@@ -1,42 +1,58 @@
 import asyncio
-import logging
+import json
+import os
+from aiohttp import web
+import gspread
+from google.oauth2.service_account import Credentials
 from aiogram import Bot, Dispatcher, types
-from aiogram.filters import Command
-from aiogram.types import InlineKeyboardMarkup, InlineKeyboardButton
+from aiogram.filters import CommandStart
 
-API_TOKEN = '8735041657:AAFVtc6d_dyvh_udzVOsk2wlkbp-KKOTvnI'
+API_TOKEN = os.environ["API_TOKEN"]
+SPREADSHEET_ID = os.environ["SPREADSHEET_ID"]
+CREDS_JSON = os.environ["GOOGLE_CREDENTIALS_JSON"]
 
-logging.basicConfig(level=logging.INFO)
+SCOPES = [
+    "https://www.googleapis.com/auth/spreadsheets",
+    "https://www.googleapis.com/auth/drive",
+]
+creds_dict = json.loads(CREDS_JSON)
+creds = Credentials.from_service_account_info(creds_dict, scopes=SCOPES)
+gc = gspread.authorize(creds)
+sheet = gc.open_by_key(SPREADSHEET_ID)
+
+sheets_lock = asyncio.Lock()
+
 bot = Bot(token=API_TOKEN)
 dp = Dispatcher()
 
-def buy_keyboard():
-    return InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="🛒 شراء إيميل (فوري)", callback_data="buy_email")]
-    ])
 
-@dp.message(Command("start"))
-async def send_welcome(message: types.Message):
-    await message.answer(
-        "أهلاً بك في متجر الإيميلات الفوري! 📧\nاضغط على الزر أدناه لشراء واستلام إيميلك فوراً:",
-        reply_markup=buy_keyboard()
-    )
+async def health_check(request):
+    return web.Response(text="OK")
 
-@dp.callback_query(lambda c: c.data == 'buy_email')
-async def process_buy(callback_query: types.CallbackQuery):
-    user_id = callback_query.from_user.id
-    sample_email = "test_user_2026@gmail.com:Password123"
 
-    await bot.send_message(
-        chat_id=user_id,
-        text=f"✅ **تم الشراء بنجاح!**\n\n📧 **بيانات الإيميل:**\n`{sample_email}`\n\n*اضغط على النص لنسخه مباشرة.*",
-        parse_mode="Markdown"
-    )
-    await callback_query.answer("تم تسليم الإيميل بنجاح!")
+@dp.message(CommandStart())
+async def start_handler(message: types.Message):
+    async with sheets_lock:
+        ws = sheet.sheet1
+        # مثال بسيط: قراءة الصفوف أو تسجيل المستخدم إذا لم يكن موجوداً
+        rows = ws.get_all_values()
+    await message.answer(f"أهلاً بك! المتجر متصل بقاعدة البيانات ({len(rows)} صف).")
+
+
+async def start_web_server():
+    app = web.Application()
+    app.router.add_get("/", health_check)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    port = int(os.environ.get("PORT", 10000))
+    site = web.TCPSite(runner, "0.0.0.0", port)
+    await site.start()
+
 
 async def main():
-    print("🚀 البوت شغال هلق وعم يستمع للرسائل...")
+    await start_web_server()
     await dp.start_polling(bot)
 
-if __name__ == '__main__':
+
+if __name__ == "__main__":
     asyncio.run(main())
