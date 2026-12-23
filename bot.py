@@ -3,6 +3,7 @@ import json
 import logging
 import os
 import re
+from html import escape
 from aiohttp import web
 import gspread
 from google.oauth2.service_account import Credentials
@@ -56,15 +57,40 @@ main_menu = ReplyKeyboardMarkup(
 )
 
 DEFAULT_SETTINGS = {
-    "support_username": "@support",
+    "support_username": "@Alaaa057",
     "sham_cash_address": "18a4c2941387daeaf0256639ffc705e8",
     "usdt_network": "BEP20",
     "usdt_address": "0xd22ccb682b5a8f1dbf6152882673b0130620cb11",
     "payment_methods": "بعد التحويل على شام كاش أو USDT (BEP20)، أرسل رقم العملية أو صورة الإيصال للدعم الفني.",
     "ref_percent": "5",
     "old_email_price": "0.60",
-    "new_email_price": "1.00",
+    "new_good_price": "0.45",
+    "new_normal_price": "0.20",
+    "domain_price": "0.12",
     "welcome_text": "أهلاً بك في متجر الإيميلات الفوري! 📧✨",
+}
+
+CATEGORY_META = {
+    "old": {
+        "title": "📁 إيميلات قديمة",
+        "price_key": "old_email_price",
+        "warranty": "يرجى تسجيل الإيميلات أول مرة على إنترنت (بيانات) سوري — كفالة لمدة 3 أيام من تاريخ الشراء.",
+    },
+    "new_good": {
+        "title": "✨ إيميلات جديدة جودة ممتازة",
+        "price_key": "new_good_price",
+        "warranty": "كفالة يومين من تاريخ الشراء.",
+    },
+    "new_normal": {
+        "title": "🆕 إيميلات جديدة جودة عادية",
+        "price_key": "new_normal_price",
+        "warranty": "كفالة 12 ساعة من تاريخ الشراء.",
+    },
+    "domain": {
+        "title": "🌐 حسابات دومين",
+        "price_key": "domain_price",
+        "warranty": "كفالة 24 ساعة من تاريخ الشراء.",
+    },
 }
 
 
@@ -72,7 +98,7 @@ def get_or_create_ws(title: str, headers: list[str]):
     try:
         ws = spreadsheet.worksheet(title)
     except gspread.WorksheetNotFound:
-        ws = spreadsheet.add_worksheet(title=title, rows=400, cols=10)
+        ws = spreadsheet.add_worksheet(title=title, rows=500, cols=10)
         ws.append_row(headers)
     values = ws.get_all_values()
     if not values:
@@ -81,7 +107,9 @@ def get_or_create_ws(title: str, headers: list[str]):
 
 
 def init_sheets():
-    users_ws = get_or_create_ws("Users", ["user_id", "username", "balance", "ref_by", "orders_count"])
+    users_ws = get_or_create_ws(
+        "Users", ["user_id", "username", "balance", "ref_by", "orders_count", "ref_balance"]
+    )
     stock_ws = get_or_create_ws("Stock", ["item_name", "price", "email", "status"])
     orders_ws = get_or_create_ws("Orders", ["user_id", "item_name", "price", "email"])
     settings_ws = get_or_create_ws("Settings", ["key", "value"])
@@ -124,24 +152,43 @@ async def get_or_create_user(user: types.User, ref_by: str = "") -> dict:
                 balance = parse_price(row[2]) if len(row) > 2 else 0.0
                 orders_count = int(row[4]) if len(row) > 4 and row[4].strip().isdigit() else 0
                 ref_val = row[3].strip() if len(row) > 3 else ""
-                return {"row": idx, "user_id": uid, "balance": balance, "ref_by": ref_val, "orders_count": orders_count}
+                ref_balance = parse_price(row[5]) if len(row) > 5 else 0.0
+                return {
+                    "row": idx,
+                    "user_id": uid,
+                    "balance": balance,
+                    "ref_by": ref_val,
+                    "orders_count": orders_count,
+                    "ref_balance": ref_balance,
+                }
 
         clean_ref = ref_by.strip() if ref_by.strip() != uid else ""
         existing_ids = {r[0].strip() for r in rows[1:] if r and r[0].strip()}
         if clean_ref not in existing_ids:
             clean_ref = ""
 
-        USERS_WS.append_row([uid, user.username or "", "0.00", clean_ref, "0"])
-        return {"row": len(rows) + 1, "user_id": uid, "balance": 0.0, "ref_by": clean_ref, "orders_count": 0}
+        USERS_WS.append_row([uid, user.username or "", "0.00", clean_ref, "0", "0.00"])
+        return {
+            "row": len(rows) + 1,
+            "user_id": uid,
+            "balance": 0.0,
+            "ref_by": clean_ref,
+            "orders_count": 0,
+            "ref_balance": 0.0,
+        }
 
 
 def classify_category(item_name: str) -> str:
     name = item_name.strip().lower()
+    if "دومين" in name or "domain" in name:
+        return "domain"
+    if "ممتاز" in name or "good" in name or "vip" in name:
+        return "new_good"
     if "جديد" in name or "new" in name:
-        return "new"
+        return "new_normal"
     if "قديم" in name or "old" in name:
         return "old"
-    return "other"
+    return "new_normal"
 
 
 @dp.message(CommandStart())
@@ -152,11 +199,12 @@ async def cmd_start(message: types.Message):
     user_data = await get_or_create_user(message.from_user, ref_by=ref_by)
 
     text = (
-        f"{settings['welcome_text']}\n\n"
-        f"💰 رصيدك الحالي: {user_data['balance']:.2f}$\n\n"
+        f"{escape(settings['welcome_text'])}\n\n"
+        f"💰 رصيدك الحالي: <b>{user_data['balance']:.2f}$</b>\n"
+        f"🎁 أرباح الإحالة: <b>{user_data['ref_balance']:.2f}$</b>\n\n"
         "اختر الخدمة من الأزرار أدناه:"
     )
-    await message.answer(text, reply_markup=main_menu)
+    await message.answer(text, reply_markup=main_menu, parse_mode="HTML")
 
 
 @dp.message(F.text == "📧 قائمة الإيميلات والمخزن")
@@ -165,26 +213,35 @@ async def show_categories(message: types.Message):
     async with sheets_lock:
         rows = STOCK_WS.get_all_values()[1:]
 
-    old_count = sum(1 for r in rows if len(r) >= 4 and r[3].strip().lower() == "available" and classify_category(r[0]) == "old")
-    new_count = sum(1 for r in rows if len(r) >= 4 and r[3].strip().lower() == "available" and classify_category(r[0]) == "new")
-    other_count = sum(1 for r in rows if len(r) >= 4 and r[3].strip().lower() == "available" and classify_category(r[0]) == "other")
+    counts = {k: 0 for k in CATEGORY_META}
+    for r in rows:
+        if len(r) >= 4 and r[3].strip().lower() == "available":
+            cat = classify_category(r[0])
+            counts[cat] = counts.get(cat, 0) + 1
 
-    old_price = parse_price(settings["old_email_price"])
-    new_price = parse_price(settings["new_email_price"])
+    p_old = parse_price(settings["old_email_price"])
+    p_good = parse_price(settings["new_good_price"])
+    p_norm = parse_price(settings["new_normal_price"])
+    p_dom = parse_price(settings["domain_price"])
 
     keyboard = InlineKeyboardMarkup(
         inline_keyboard=[
-            [InlineKeyboardButton(text=f"📁 إيميلات قديمة ({old_count}) — ~{old_price:.2f}$", callback_data="cat:old")],
-            [InlineKeyboardButton(text=f"🆕 إيميلات جديدة ({new_count}) — ~{new_price:.2f}$", callback_data="cat:new")],
-            [InlineKeyboardButton(text=f"📦 أصناف أخرى ({other_count})", callback_data="cat:other")],
+            [InlineKeyboardButton(text=f"📁 إيميلات قديمة ({counts['old']}) — {p_old:.2f}$", callback_data="cat:old")],
+            [InlineKeyboardButton(text=f"✨ إيميلات جديدة ممتازة ({counts['new_good']}) — {p_good:.2f}$", callback_data="cat:new_good")],
+            [InlineKeyboardButton(text=f"🆕 إيميلات جديدة عادية ({counts['new_normal']}) — {p_norm:.2f}$", callback_data="cat:new_normal")],
+            [InlineKeyboardButton(text=f"🌐 حسابات دومين ({counts['domain']}) — {p_dom:.2f}$", callback_data="cat:domain")],
         ]
     )
-    await message.answer("اختر فئة الإيميلات لعرض المتوفر والشراء:", reply_markup=keyboard)
+    await message.answer("اختر فئة الإيميلات لعرض الشروط والمخزون:", reply_markup=keyboard)
 
 
 @dp.callback_query(F.data.startswith("cat:"))
 async def show_category_items(callback: types.CallbackQuery):
     cat = callback.data.split(":", 1)[1]
+    meta = CATEGORY_META.get(cat, CATEGORY_META["new_normal"])
+    settings = await get_settings()
+    default_price = parse_price(settings[meta["price_key"]])
+
     async with sheets_lock:
         rows = STOCK_WS.get_all_values()
 
@@ -192,34 +249,42 @@ async def show_category_items(callback: types.CallbackQuery):
     for row_idx, r in enumerate(rows[1:], start=2):
         if len(r) >= 4 and r[3].strip().lower() == "available":
             if classify_category(r[0]) == cat:
-                items.append((row_idx, r[0].strip(), parse_price(r[1])))
+                price = parse_price(r[1]) or default_price
+                items.append((row_idx, r[0].strip(), price))
 
-    title_map = {
-        "old": "📁 الإيميلات القديمة المتوفرة:",
-        "new": "🆕 الإيميلات الجديدة المتوفرة:",
-        "other": "📦 أصناف أخرى متوفرة:",
-    }
+    header = (
+        f"<b>{escape(meta['title'])}</b>\n"
+        f"💵 السعر: <b>{default_price:.2f}$</b>\n"
+        f"🛡 {escape(meta['warranty'])}\n"
+    )
 
     if not items:
-        await callback.message.answer(f"{title_map.get(cat, 'المخزون')}\n\nلا توجد عناصر متوفرة حالياً.")
+        await callback.message.answer(f"{header}\n📭 لا توجد عناصر متوفرة حالياً.", parse_mode="HTML")
         await callback.answer()
         return
 
-    lines = [title_map.get(cat, "المخزون"), ""]
+    lines = [header, "<b>المتوفر حالياً:</b>"]
     buttons = []
     for i, (row_idx, name, price) in enumerate(items[:15], start=1):
-        lines.append(f"{i}. {name} — السعر: {price:.2f}$")
+        lines.append(f"{i}. {escape(name)} — {price:.2f}$")
         buttons.append(
-            [InlineKeyboardButton(text=f"🛒 شراء #{i} ({price:.2f}$)", callback_data=f"buy:{row_idx}")]
+            [InlineKeyboardButton(text=f"🛒 شراء #{i} ({price:.2f}$)", callback_data=f"buy:{row_idx}:{cat}")]
         )
 
-    await callback.message.answer("\n".join(lines), reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons))
+    await callback.message.answer(
+        "\n".join(lines),
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons),
+        parse_mode="HTML",
+    )
     await callback.answer()
 
 
 @dp.callback_query(F.data.startswith("buy:"))
 async def process_buy(callback: types.CallbackQuery):
-    row_idx = int(callback.data.split(":", 1)[1])
+    parts = callback.data.split(":")
+    row_idx = int(parts[1])
+    cat = parts[2] if len(parts) > 2 else "new_normal"
+    meta = CATEGORY_META.get(cat, CATEGORY_META["new_normal"])
     uid = str(callback.from_user.id)
 
     async with sheets_lock:
@@ -267,11 +332,13 @@ async def process_buy(callback: types.CallbackQuery):
         ORDERS_WS.append_row([uid, item_name, f"{price:.2f}", email_val])
 
     await callback.message.answer(
-        "✅ تم الشراء بنجاح!\n\n"
-        f"📦 الصنف: {item_name}\n"
-        f"✉️ الإيميل: {email_val}\n"
+        "✅ <b>تم الشراء بنجاح!</b>\n\n"
+        f"📦 الصنف: {escape(item_name)}\n"
+        f"✉️ الإيميل: <code>{escape(email_val)}</code>\n"
         f"💵 المبلغ المخصوم: {price:.2f}$\n"
-        f"💰 رصيدك المتبقي: {new_balance:.2f}$"
+        f"💰 رصيدك المتبقي: {new_balance:.2f}$\n"
+        f"🛡 {escape(meta['warranty'])}",
+        parse_mode="HTML",
     )
     await callback.answer()
 
@@ -279,16 +346,21 @@ async def process_buy(callback: types.CallbackQuery):
 @dp.message(F.text == "💳 شحن الرصيد وطرق الدفع")
 async def topup_info(message: types.Message):
     settings = await get_settings()
+    sham = escape(settings["sham_cash_address"])
+    usdt = escape(settings["usdt_address"])
+    net = escape(settings["usdt_network"])
+    methods = escape(settings["payment_methods"])
+    support = escape(settings["support_username"])
+
     await message.answer(
-        "💳 شحن الرصيد وطرق الدفع\n\n"
-        "🏦 شام كاش (ShamCash):\n"
-        f"{settings['sham_cash_address']}\n\n"
-        f"🪙 USDT ({settings['usdt_network']}):\n"
-        f"{settings['usdt_address']}\n\n"
-        f"{settings['payment_methods']}\n\n"
-        f"رقم حسابك: {message.from_user.id}\n"
-        "الدعم الفني:\n"
-        f"{settings['support_username']}"
+        "💳 <b>شحن الرصيد وطرق الدفع</b>\n"
+        "<i>اضغط على العنوان لنسخه</i>\n\n"
+        f"🏦 شام كاش (ShamCash):\n<code>{sham}</code>\n\n"
+        f"🪙 USDT ({net}):\n<code>{usdt}</code>\n\n"
+        f"{methods}\n\n"
+        f"رقم حسابك: <code>{message.from_user.id}</code>\n"
+        f"الدعم الفني: <code>{support}</code>",
+        parse_mode="HTML",
     )
 
 
@@ -298,31 +370,83 @@ async def my_account(message: types.Message):
     async with sheets_lock:
         orders = [r for r in ORDERS_WS.get_all_values()[1:] if r and r[0].strip() == str(message.from_user.id)]
 
+    kb = None
+    if user_data["ref_balance"] > 0:
+        kb = InlineKeyboardMarkup(
+            inline_keyboard=[
+                [InlineKeyboardButton(text=f"💸 سحب أرباح الإحالة ({user_data['ref_balance']:.2f}$)", callback_data="claim_ref")]
+            ]
+        )
+
     await message.answer(
-        "👤 حسابي وسجلي الشامل\n\n"
-        f"🆔 المعرف: {message.from_user.id}\n"
-        f"💰 الرصيد: {user_data['balance']:.2f}$\n"
-        f"🛒 عدد الطلبات: {len(orders)}"
+        "👤 <b>حسابي وسجلي الشامل</b>\n\n"
+        f"🆔 المعرف: <code>{message.from_user.id}</code>\n"
+        f"💰 الرصيد: <b>{user_data['balance']:.2f}$</b>\n"
+        f"🎁 أرباح الإحالة: <b>{user_data['ref_balance']:.2f}$</b>\n"
+        f"🛒 عدد الطلبات: <b>{len(orders)}</b>",
+        reply_markup=kb,
+        parse_mode="HTML",
     )
 
 
 @dp.message(F.text == "🎁 نظام الإحالة والمكافآت")
 async def referral_info(message: types.Message):
+    user_data = await get_or_create_user(message.from_user)
     settings = await get_settings()
     ref_pct = parse_price(settings["ref_percent"])
     me = await bot.get_me()
     link = f"https://t.me/{me.username}?start={message.from_user.id}"
-    await message.answer(
-        "🎁 نظام الإحالة والمكافآت\n\n"
-        f"تحصل على عمولة {ref_pct:.0f}% من كل إيداع يشحنه الأشخاص الذين تدعوهم.\n\n"
-        f"شارك رابطك الخاص:\n{link}"
+
+    kb = InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text=f"💸 سحب أرباح الإحالة إلى الرصيد ({user_data['ref_balance']:.2f}$)", callback_data="claim_ref")]
+        ]
     )
+
+    await message.answer(
+        "🎁 <b>نظام الإحالة والمكافآت</b>\n\n"
+        f"تحصل على عمولة <b>{ref_pct:.0f}%</b> تلقائياً من كل إيداع يشحنه الأشخاص الذين تدعوهم.\n"
+        f"💰 رصيد الإحالة المتاح للسحب: <b>{user_data['ref_balance']:.2f}$</b>\n\n"
+        f"شارك رابطك الخاص:\n<code>{escape(link)}</code>",
+        reply_markup=kb,
+        parse_mode="HTML",
+    )
+
+
+@dp.callback_query(F.data == "claim_ref")
+async def claim_referral_balance(callback: types.CallbackQuery):
+    uid = str(callback.from_user.id)
+    async with sheets_lock:
+        rows = USERS_WS.get_all_values()
+        for idx, r in enumerate(rows[1:], start=2):
+            if r and r[0].strip() == uid:
+                bal = parse_price(r[2]) if len(r) > 2 else 0.0
+                ref_bal = parse_price(r[5]) if len(r) > 5 else 0.0
+                if ref_bal <= 0:
+                    await callback.answer("لا يوجد رصيد إحالة متاح للسحب حالياً.", show_alert=True)
+                    return
+
+                new_bal = bal + ref_bal
+                USERS_WS.update_cell(idx, 3, f"{new_bal:.2f}")
+                USERS_WS.update_cell(idx, 6, "0.00")
+                await callback.message.answer(
+                    f"✅ تم تحويل <b>{ref_bal:.2f}$</b> من أرباح الإحالة إلى رصيدك.\n"
+                    f"💰 رصيدك الجديد: <b>{new_bal:.2f}$</b>",
+                    parse_mode="HTML",
+                )
+                await callback.answer()
+                return
+
+    await callback.answer("أرسل /start أولاً.", show_alert=True)
 
 
 @dp.message(F.text == "🛠 الدعم الفني")
 async def support_info(message: types.Message):
     settings = await get_settings()
-    await message.answer(f"🛠 للدعم الفني تواصل مع:\n{settings['support_username']}")
+    await message.answer(
+        f"🛠 للدعم الفني تواصل مع:\n<code>{escape(settings['support_username'])}</code>",
+        parse_mode="HTML",
+    )
 
 
 @dp.message(Command("addbalance"))
@@ -372,9 +496,9 @@ async def cmd_add_balance(message: types.Message):
             bonus = (amount * ref_pct) / 100.0
             for idx, r in enumerate(rows[1:], start=2):
                 if r and r[0].strip() == ref_by:
-                    ref_bal = parse_price(r[2]) if len(r) > 2 else 0.0
-                    USERS_WS.update_cell(idx, 3, f"{ref_bal + bonus:.2f}")
-                    bonus_msg = f"\n🎁 تمت إضافة عمولة إحالة {bonus:.2f}$ ({ref_pct:.0f}%) إلى {ref_by}."
+                    ref_bal = parse_price(r[5]) if len(r) > 5 else 0.0
+                    USERS_WS.update_cell(idx, 6, f"{ref_bal + bonus:.2f}")
+                    bonus_msg = f"\n🎁 تمت إضافة عمولة إحالة {bonus:.2f}$ ({ref_pct:.0f}%) إلى رصيد إحالات {ref_by}."
                     break
 
     await message.answer(
@@ -435,5 +559,6 @@ async def main():
 
 if __name__ == "__main__":
     asyncio.run(main())
+
 
 
