@@ -35,6 +35,7 @@ SHAMCASH_FEED_CHAT_ID = os.environ.get("SHAMCASH_FEED_CHAT_ID", "").strip()
 USDT_BEP20_CONTRACT = "0x55d398326f99059fF775485246999027B3197955".lower()
 USDT_DECIMALS = 18
 MIN_DEPOSIT_USD = 0.25
+MAX_BULK_QTY = 100
 NO_PREVIEW = LinkPreviewOptions(is_disabled=True)
 
 ADMIN_IDS = {
@@ -53,6 +54,7 @@ spreadsheet = gc.open_by_key(SPREADSHEET_ID)
 
 sheets_lock = asyncio.Lock()
 pending_verifications: dict[int, str] = {}
+pending_bulk_buy: dict[int, str] = {}
 # طلبات شام كاش اليدوية: req_id -> {user_id, user_label, tx_id, status}
 pending_sham_requests: dict[str, dict] = {}
 # انتظار إدخال المبلغ من الأدمن: admin_id -> req_id
@@ -553,99 +555,42 @@ async def show_category_items(callback: types.CallbackQuery):
     async with sheets_lock:
         rows = STOCK_WS.get_all_values()
 
-    items = []
-    for row_idx, r in enumerate(rows[1:], start=2):
+    available_count = 0
+    for r in rows[1:]:
         if len(r) >= 4 and r[3].strip().lower() == "available":
             if classify_category(r[0]) == cat:
-                price = parse_price(r[1]) or default_price
-                items.append((row_idx, r[0].strip(), price))
+                available_count += 1
 
-    header = (
+    text = (
         f"<b>{escape(meta['title'])}</b>\n"
-        f"💵 السعر: <b>{default_price:.2f}$</b>\n"
-        f"🛡 {escape(meta['warranty'])}\n"
+        f"💵 السعر للوحدة: <b>{default_price:.2f}$</b>\n"
+        f"📦 المتوفر حالياً: <b>{available_count}</b>\n"
+        f"🛡 {escape(meta['warranty'])}"
     )
 
-    if not items:
-        await callback.message.answer(f"{header}\n📭 لا توجد عناصر متوفرة حالياً.", parse_mode="HTML")
+    if available_count == 0:
+        await callback.message.answer(f"{text}\n\n📭 لا توجد عناصر متوفرة حالياً.", parse_mode="HTML")
         await callback.answer()
         return
 
-    lines = [header, "<b>المتوفر حالياً:</b>"]
-    buttons = []
-    for i, (row_idx, name, price) in enumerate(items[:15], start=1):
-        lines.append(f"{i}. {escape(name)} — {price:.2f}$")
-        buttons.append(
-            [InlineKeyboardButton(text=f"🛒 شراء #{i} ({price:.2f}$)", callback_data=f"buy:{row_idx}:{cat}")]
-        )
-
-    await callback.message.answer(
-        "\n".join(lines),
-        reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons),
-        parse_mode="HTML",
+    kb = InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text="🛒 شراء (تحديد الكمية)", callback_data=f"ask_qty:{cat}")]
+        ]
     )
+    await callback.message.answer(text, reply_markup=kb, parse_mode="HTML")
     await callback.answer()
 
 
-@dp.callback_query(F.data.startswith("buy:"))
-async def process_buy(callback: types.CallbackQuery):
-    parts = callback.data.split(":")
-    row_idx = int(parts[1])
-    cat = parts[2] if len(parts) > 2 else "new_normal"
+@dp.callback_query(F.data.startswith("ask_qty:"))
+async def ask_buy_quantity(callback: types.CallbackQuery):
+    cat = callback.data.split(":", 1)[1]
     meta = CATEGORY_META.get(cat, CATEGORY_META["new_normal"])
-    uid = str(callback.from_user.id)
-
-    async with sheets_lock:
-        stock_rows = STOCK_WS.get_all_values()
-        if row_idx < 2 or row_idx > len(stock_rows):
-            await callback.answer("هذا العنصر غير متوفر.", show_alert=True)
-            return
-
-        item_row = stock_rows[row_idx - 1]
-        if len(item_row) < 4 or item_row[3].strip().lower() != "available":
-            await callback.answer("تم بيع هذا الإيميل مسبقاً.", show_alert=True)
-            return
-
-        item_name = item_row[0].strip()
-        price = parse_price(item_row[1])
-        email_val = item_row[2].strip()
-
-        user_rows = USERS_WS.get_all_values()
-        user_row_idx = None
-        user_balance = 0.0
-        orders_count = 0
-
-        for idx, r in enumerate(user_rows[1:], start=2):
-            if r and r[0].strip() == uid:
-                user_row_idx = idx
-                user_balance = parse_price(r[2]) if len(r) > 2 else 0.0
-                orders_count = int(r[4]) if len(r) > 4 and r[4].strip().isdigit() else 0
-                break
-
-        if user_row_idx is None:
-            await callback.answer("أرسل /start أولاً.", show_alert=True)
-            return
-
-        if user_balance < price:
-            await callback.answer(
-                f"رصيدك غير كافٍ ({user_balance:.2f}$). المطلوب: {price:.2f}$",
-                show_alert=True,
-            )
-            return
-
-        new_balance = user_balance - price
-        USERS_WS.update_cell(user_row_idx, 3, f"{new_balance:.2f}")
-        USERS_WS.update_cell(user_row_idx, 5, str(orders_count + 1))
-        STOCK_WS.update_cell(row_idx, 4, "sold")
-        ORDERS_WS.append_row([uid, item_name, f"{price:.2f}", email_val])
-
+    pending_bulk_buy[callback.from_user.id] = cat
     await callback.message.answer(
-        "✅ <b>تم الشراء بنجاح!</b>\n\n"
-        f"📦 الصنف: {escape(item_name)}\n"
-        f"✉️ الإيميل: <code>{escape(email_val)}</code>\n"
-        f"💵 المبلغ المخصوم: {price:.2f}$\n"
-        f"💰 رصيدك المتبقي: {new_balance:.2f}$\n"
-        f"🛡 {escape(meta['warranty'])}",
+        f"🔢 أرسل الآن <b>الكمية</b> المطلوبة من فئة <b>{escape(meta['title'])}</b>\n"
+        f"• مثال: <code>5</code> (الحد الأقصى للطلب الواحد: {MAX_BULK_QTY})\n"
+        "• للإلغاء أرسل <code>/cancel</code>",
         parse_mode="HTML",
     )
     await callback.answer()
@@ -796,8 +741,15 @@ async def shamcash_admin_reject(callback: types.CallbackQuery):
 
 @dp.message(Command("cancel"))
 async def cmd_cancel(message: types.Message):
+    cancelled = False
     if admin_waiting_amount.pop(message.from_user.id, None):
-        await message.answer("✅ تم إلغاء إدخال المبلغ.")
+        cancelled = True
+    if pending_bulk_buy.pop(message.from_user.id, None):
+        cancelled = True
+    if pending_verifications.pop(message.from_user.id, None):
+        cancelled = True
+    if cancelled:
+        await message.answer("✅ تم إلغاء العملية.")
 
 
 @dp.message(F.text == "👤 حسابي")
@@ -927,7 +879,7 @@ async def handle_pending_proof_or_fallback(message: types.Message):
     uid = message.from_user.id
     text_body = (message.caption or message.text or "").strip()
 
-    # 1) إذا كان الأدمن يكتب المبلغ لطلب شام كاش محدد
+    # 0) إذا كان الأدمن يكتب المبلغ لطلب شام كاش محدد
     if uid in ADMIN_IDS and uid in admin_waiting_amount:
         req_id = admin_waiting_amount.pop(uid)
         req = pending_sham_requests.get(req_id)
@@ -951,6 +903,99 @@ async def handle_pending_proof_or_fallback(message: types.Message):
         ok, msg = await settle_sham_payment(req["tx_id"], req["user_id"], amount, "manual_admin")
         if not ok:
             await message.answer(f"❌ {msg}")
+        return
+
+    # 1) إذا كان المستخدم يحدد كمية الشراء لفئة معينة
+    if uid in pending_bulk_buy:
+        cat = pending_bulk_buy.pop(uid)
+        meta = CATEGORY_META.get(cat, CATEGORY_META["new_normal"])
+        settings = await get_settings()
+        default_price = parse_price(settings[meta["price_key"]])
+
+        if not text_body.isdigit() or int(text_body) <= 0:
+            pending_bulk_buy[uid] = cat
+            await message.answer(
+                "❌ أرسل رقماً صحيحاً أكبر من 0 (مثال: <code>5</code>) أو <code>/cancel</code>.",
+                parse_mode="HTML",
+            )
+            return
+
+        qty = int(text_body)
+        if qty > MAX_BULK_QTY:
+            pending_bulk_buy[uid] = cat
+            await message.answer(
+                f"❌ الحد الأقصى للكمية في الطلب الواحد هو <b>{MAX_BULK_QTY}</b>. أرسل رقماً أقل أو <code>/cancel</code>.",
+                parse_mode="HTML",
+            )
+            return
+
+        uid_str = str(uid)
+        async with sheets_lock:
+            stock_rows = STOCK_WS.get_all_values()
+            matched = []
+            for row_idx, r in enumerate(stock_rows[1:], start=2):
+                if len(r) >= 4 and r[3].strip().lower() == "available":
+                    if classify_category(r[0]) == cat:
+                        price = parse_price(r[1]) or default_price
+                        email_val = r[2].strip() if len(r) > 2 else ""
+                        if not email_val:
+                            continue
+                        matched.append((row_idx, r[0].strip(), price, email_val))
+                        if len(matched) == qty:
+                            break
+
+            if len(matched) < qty:
+                await message.answer(
+                    f"❌ المتوفر حالياً <b>{len(matched)}</b> فقط من فئة <b>{escape(meta['title'])}</b>.",
+                    parse_mode="HTML",
+                )
+                return
+
+            total_price = round(sum(x[2] for x in matched), 2)
+
+            user_rows = USERS_WS.get_all_values()
+            user_row_idx = None
+            user_balance = 0.0
+            orders_count = 0
+            for idx, r in enumerate(user_rows[1:], start=2):
+                if r and r[0].strip() == uid_str:
+                    user_row_idx = idx
+                    user_balance = parse_price(r[2]) if len(r) > 2 else 0.0
+                    orders_count = int(r[4]) if len(r) > 4 and r[4].strip().isdigit() else 0
+                    break
+
+            if user_row_idx is None:
+                await message.answer("❌ أرسل /start أولاً.")
+                return
+
+            if user_balance < total_price:
+                await message.answer(
+                    f"❌ رصيدك غير كافٍ (<b>{user_balance:.2f}$</b>). المطلوب لـ {qty} عناصر: <b>{total_price:.2f}$</b>.",
+                    parse_mode="HTML",
+                )
+                return
+
+            new_balance = round(user_balance - total_price, 2)
+            USERS_WS.update_cell(user_row_idx, 3, f"{new_balance:.2f}")
+            USERS_WS.update_cell(user_row_idx, 5, str(orders_count + qty))
+
+            delivered_emails = []
+            for row_idx, item_name, price, email_val in matched:
+                STOCK_WS.update_cell(row_idx, 4, "sold")
+                ORDERS_WS.append_row([uid_str, item_name, f"{price:.2f}", email_val])
+                delivered_emails.append(email_val)
+
+        emails_text = "\n".join(f"{i}. <code>{escape(e)}</code>" for i, e in enumerate(delivered_emails, start=1))
+        await message.answer(
+            "✅ <b>تم الشراء بنجاح!</b>\n\n"
+            f"📦 الفئة: {escape(meta['title'])}\n"
+            f"🔢 الكمية: <b>{qty}</b>\n"
+            f"💵 الإجمالي المخصوم: <b>{total_price:.2f}$</b>\n"
+            f"💰 رصيدك المتبقي: <b>{new_balance:.2f}$</b>\n\n"
+            f"✉️ <b>الإيميلات:</b>\n{emails_text}\n\n"
+            f"🛡 {escape(meta['warranty'])}",
+            parse_mode="HTML",
+        )
         return
 
     method = pending_verifications.get(uid)
@@ -1113,6 +1158,7 @@ async def main():
 
 if __name__ == "__main__":
     asyncio.run(main())
+
 
 
 
