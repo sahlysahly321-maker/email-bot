@@ -29,6 +29,7 @@ SPREADSHEET_ID = os.environ["SPREADSHEET_ID"]
 CREDS_JSON = os.environ["GOOGLE_CREDENTIALS_JSON"]
 BSCSCAN_API_KEY = os.environ.get("BSCSCAN_API_KEY", "").strip()
 ETHERSCAN_API_KEY = os.environ.get("ETHERSCAN_API_KEY", "").strip()
+SHAMCASH_FEED_CHAT_ID = os.environ.get("SHAMCASH_FEED_CHAT_ID", "").strip()
 
 USDT_BEP20_CONTRACT = "0x55d398326f99059fF775485246999027B3197955".lower()
 USDT_DECIMALS = 18
@@ -51,6 +52,10 @@ spreadsheet = gc.open_by_key(SPREADSHEET_ID)
 
 sheets_lock = asyncio.Lock()
 pending_verifications: dict[int, str] = {}
+# tx_id_lower -> {"user_id": int, "amount_usd": float | None}
+pending_sham_txs: dict[str, dict] = {}
+# tx_id_lower -> amount_usd (من إشعارات القناة إذا وصلت قبل طلب الزبون)
+unmatched_sham_feed: dict[str, float] = {}
 
 bot = Bot(token=API_TOKEN)
 dp = Dispatcher()
@@ -282,6 +287,58 @@ async def apply_balance_with_referral(target_uid: str, amount: float) -> tuple[b
     return True, f"✅ تم شحن {amount:.2f}$ للحساب {target_uid}. الرصيد الجديد: {new_bal:.2f}${bonus_msg}"
 
 
+def extract_sham_tx_and_amount(text: str, rate: float) -> tuple[str, float]:
+    tx_match = re.search(r"(?:tx|ref|id|عملية|رقم)?[:\s#-]*([A-Za-z0-9_-]{6,40})", text, re.I)
+    tx_id = tx_match.group(1).lower() if tx_match else ""
+    num_matches = [parse_price(m) for m in re.findall(r"\d+(?:[.,]\d+)?", text)]
+    amount_usd = 0.0
+    for val in num_matches:
+        if val <= 0:
+            continue
+        if "usd" in text.lower() or "$" in text:
+            amount_usd = val if val < rate else round(val / rate, 2)
+            break
+        if val > rate * 2:
+            amount_usd = round(val / rate, 2)
+            break
+        if amount_usd == 0.0:
+            amount_usd = val
+    return tx_id, amount_usd
+
+
+async def settle_sham_payment(tx_id: str, uid: int, amount_usd: float, source: str):
+    if amount_usd < MIN_DEPOSIT_USD:
+        return False, f"المبلغ ({amount_usd:.2f}$) أقل من الحد الأدنى {MIN_DEPOSIT_USD:.2f}$."
+    if await is_payment_used(tx_id):
+        return False, "تم استخدام رقم العملية هذا مسبقاً."
+
+    await mark_payment_used(tx_id, f"sham_cash_{source}", uid, amount_usd)
+    ok, msg = await apply_balance_with_referral(str(uid), amount_usd)
+    if ok:
+        try:
+            await bot.send_message(
+                uid,
+                f"✅ <b>تم التحقق التلقائي من شام كاش!</b>\n"
+                f"💵 المبلغ المضاف: <b>{amount_usd:.2f}$</b>\n"
+                f"🔖 رقم العملية: <code>{escape(tx_id)}</code>",
+                parse_mode="HTML",
+                link_preview_options=NO_PREVIEW,
+            )
+        except Exception:
+            pass
+        for admin_id in ADMIN_IDS:
+            try:
+                await bot.send_message(
+                    admin_id,
+                    f"🤖 شحن تلقائي شام كاش ({source}): <code>{uid}</code> | {amount_usd:.2f}$ | <code>{escape(tx_id)}</code>",
+                    parse_mode="HTML",
+                    link_preview_options=NO_PREVIEW,
+                )
+            except Exception:
+                pass
+    return ok, msg
+
+
 async def safe_json_get(session: aiohttp.ClientSession, url: str, params: dict) -> dict | None:
     try:
         async with session.get(url, params=params) as resp:
@@ -379,6 +436,34 @@ async def verify_usdt_bep20_tx(tx_hash: str, expected_address: str) -> tuple[boo
         return False, 0.0, "العملية لا تحتوي على تحويل USDT BEP20 إلى عنوان المتجر."
 
     return True, round(total_usdt, 4), "تم التحقق تلقائياً من الشبكة."
+
+
+@dp.channel_post()
+async def handle_shamcash_feed_channel(message: types.Message):
+    if not SHAMCASH_FEED_CHAT_ID or str(message.chat.id) != SHAMCASH_FEED_CHAT_ID:
+        return
+    body = (message.text or message.caption or "").strip()
+    if not body:
+        return
+
+    settings = await get_settings()
+    rate = parse_price(settings["usd_rate"]) or 145.0
+    tx_id, amount_usd = extract_sham_tx_and_amount(body, rate)
+    if not tx_id or amount_usd < MIN_DEPOSIT_USD:
+        return
+
+    uid_match = re.search(r"(?:user|uid|حساب)[:\s#-]*(\d{5,15})", body, re.I)
+    if uid_match:
+        uid = int(uid_match.group(1))
+        await settle_sham_payment(tx_id, uid, amount_usd, "feed_uid")
+        return
+
+    pending = pending_sham_txs.pop(tx_id, None)
+    if pending:
+        await settle_sham_payment(tx_id, pending["user_id"], amount_usd, "feed_match")
+        return
+
+    unmatched_sham_feed[tx_id] = amount_usd
 
 
 @dp.message(CommandStart())
@@ -639,7 +724,7 @@ async def admin_approve_payment(callback: types.CallbackQuery):
 
     ok, msg = await apply_balance_with_referral(target_uid, amount)
     if ok and ref_key and ref_key != "none":
-        await mark_payment_used(ref_key, "sham_cash", int(target_uid), amount)
+        await mark_payment_used(ref_key, "sham_cash_manual", int(target_uid), amount)
 
     await callback.message.answer(msg)
     if ok:
@@ -853,19 +938,24 @@ async def handle_pending_proof_or_fallback(message: types.Message):
         return
 
     pending_verifications.pop(uid, None)
-    ref_match = re.search(r"[A-Za-z0-9_-]{6,40}", text_body)
-    ref_key = ref_match.group(0).lower() if ref_match else ""
-    if ref_key and await is_payment_used(ref_key):
+    tx_id, detected_amount = extract_sham_tx_and_amount(text_body, rate)
+    if tx_id and await is_payment_used(tx_id):
         await message.answer("❌ تم استخدام رقم العملية هذا مسبقاً.", link_preview_options=NO_PREVIEW)
         return
 
-    detected_amount = parse_price(text_body)
-    if detected_amount > rate * 2:
-        detected_amount = round(detected_amount / rate, 2)
+    if tx_id and tx_id in unmatched_sham_feed:
+        feed_amount = unmatched_sham_feed.pop(tx_id)
+        ok, msg = await settle_sham_payment(tx_id, uid, feed_amount, "feed_queued")
+        if ok:
+            return
+
     if detected_amount < MIN_DEPOSIT_USD:
         detected_amount = MIN_DEPOSIT_USD
 
-    safe_ref = ref_key[:24] if ref_key else "none"
+    if tx_id:
+        pending_sham_txs[tx_id] = {"user_id": uid, "amount_usd": detected_amount}
+
+    safe_ref = tx_id[:24] if tx_id else "none"
     admin_kb = InlineKeyboardMarkup(
         inline_keyboard=[
             [
@@ -901,7 +991,10 @@ async def handle_pending_proof_or_fallback(message: types.Message):
         except Exception:
             pass
 
-    await message.answer("✅ تم إرسال إشعار شام كاش إلى الإدارة، سيتم التأكيد وإضافة الرصيد قريباً.", link_preview_options=NO_PREVIEW)
+    await message.answer(
+        "✅ تم استلام إشعار شام كاش؛ إذا وصل إشعار التحويل إلى القناة سيتم شحن رصيدك تلقائياً، وإلا سيؤكده الأدمن.",
+        link_preview_options=NO_PREVIEW,
+    )
 
 
 async def health_check(request):
@@ -940,6 +1033,7 @@ async def main():
 
 if __name__ == "__main__":
     asyncio.run(main())
+
 
 
 
