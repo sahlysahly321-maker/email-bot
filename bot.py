@@ -53,7 +53,7 @@ spreadsheet = gc.open_by_key(SPREADSHEET_ID)
 
 sheets_lock = asyncio.Lock()
 pending_verifications: dict[int, str] = {}
-# طلبات شام كاش اليدوية: req_id -> {user_id, user_label, tx_id, photo_id, status}
+# طلبات شام كاش اليدوية: req_id -> {user_id, user_label, tx_id, status}
 pending_sham_requests: dict[str, dict] = {}
 # انتظار إدخال المبلغ من الأدمن: admin_id -> req_id
 admin_waiting_amount: dict[int, str] = {}
@@ -774,8 +774,346 @@ async def shamcash_admin_reject(callback: types.CallbackQuery):
 
     req["status"] = "rejected"
     for admin_id, waiting_id in list(admin_waiting_amount.items()):
-    if waiting_id == req_id:
-        admin_waiting_amount.pop(admin_id, None)
+        if waiting_id == req_id:
+            admin_waiting_amount.pop(admin_id, None)
+
+    try:
+        await callback.message.edit_reply_markup(reply_markup=None)
+    except Exception:
+        pass
+
+    await callback.answer("تم رفض الطلب.")
+    try:
+        await bot.send_message(
+            req["user_id"],
+            f"❌ تم رفض طلب شحن شام كاش (رقم العملية: <code>{escape(req['tx_id'])}</code>).",
+            parse_mode="HTML",
+            link_preview_options=NO_PREVIEW,
+        )
+    except Exception:
+        pass
+
+
+@dp.message(Command("cancel"))
+async def cmd_cancel(message: types.Message):
+    if admin_waiting_amount.pop(message.from_user.id, None):
+        await message.answer("✅ تم إلغاء إدخال المبلغ.")
+
+
+@dp.message(F.text == "👤 حسابي")
+async def my_account(message: types.Message):
+    user_data = await get_or_create_user(message.from_user)
+    user_label = format_tg_user_label(message.from_user)
+
+    kb = None
+    if user_data["ref_balance"] > 0:
+        kb = InlineKeyboardMarkup(
+            inline_keyboard=[
+                [InlineKeyboardButton(text=f"💸 سحب أرباح الإحالة ({user_data['ref_balance']:.2f}$)", callback_data="claim_ref")]
+            ]
+        )
+
+    await message.answer(
+        "👤 <b>حسابي</b>\n\n"
+        f"🆔 المعرف: <code>{message.from_user.id}</code> — {user_label}\n"
+        f"💰 الرصيد: <b>{user_data['balance']:.2f}$</b>\n"
+        f"🎁 أرباح الإحالة: <b>{user_data['ref_balance']:.2f}$</b>",
+        reply_markup=kb,
+        parse_mode="HTML",
+        link_preview_options=NO_PREVIEW,
+    )
+
+
+@dp.message(F.text == "🎁 نظام الإحالة والمكافآت")
+async def referral_info(message: types.Message):
+    user_data = await get_or_create_user(message.from_user)
+    settings = await get_settings()
+    ref_pct = parse_price(settings["ref_percent"])
+    me = await bot.get_me()
+    link = f"https://t.me/{me.username}?start={message.from_user.id}"
+
+    kb = InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text=f"💸 سحب أرباح الإحالة إلى الرصيد ({user_data['ref_balance']:.2f}$)", callback_data="claim_ref")]
+        ]
+    )
+
+    await message.answer(
+        "🎁 <b>نظام الإحالة والمكافآت</b>\n\n"
+        f"تحصل على عمولة <b>{ref_pct:.0f}%</b> تلقائياً من كل إيداع يشحنه الأشخاص الذين تدعوهم.\n"
+        f"💰 رصيد الإحالة المتاح للسحب: <b>{user_data['ref_balance']:.2f}$</b>\n\n"
+        f"شارك رابطك الخاص:\n<code>{escape(link)}</code>",
+        reply_markup=kb,
+        parse_mode="HTML",
+        link_preview_options=NO_PREVIEW,
+    )
+
+
+@dp.callback_query(F.data == "claim_ref")
+async def claim_referral_balance(callback: types.CallbackQuery):
+    uid = str(callback.from_user.id)
+    async with sheets_lock:
+        rows = USERS_WS.get_all_values()
+        for idx, r in enumerate(rows[1:], start=2):
+            if r and r[0].strip() == uid:
+                bal = parse_price(r[2]) if len(r) > 2 else 0.0
+                ref_bal = parse_price(r[5]) if len(r) > 5 else 0.0
+                if ref_bal <= 0:
+                    await callback.answer("لا يوجد رصيد إحالة متاح للسحب حالياً.", show_alert=True)
+                    return
+
+                new_bal = bal + ref_bal
+                USERS_WS.update_cell(idx, 3, f"{new_bal:.2f}")
+                USERS_WS.update_cell(idx, 6, "0.00")
+                await callback.message.answer(
+                    f"✅ تم تحويل <b>{ref_bal:.2f}$</b> من أرباح الإحالة إلى رصيدك.\n"
+                    f"💰 رصيدك الجديد: <b>{new_bal:.2f}$</b>",
+                    parse_mode="HTML",
+                )
+                await callback.answer()
+                return
+
+    await callback.answer("أرسل /start أولاً.", show_alert=True)
+
+
+@dp.message(F.text == "🛠 الدعم الفني")
+async def support_info(message: types.Message):
+    settings = await get_settings()
+    await message.answer(
+        f"🛠 للدعم الفني تواصل مع:\n<code>{escape(settings['support_username'])}</code>",
+        parse_mode="HTML",
+        link_preview_options=NO_PREVIEW,
+    )
+
+
+@dp.message(Command("addbalance"))
+async def cmd_add_balance(message: types.Message):
+    if message.from_user.id not in ADMIN_IDS:
+        return
+    parts = (message.text or "").split()
+    if len(parts) != 3:
+        await message.answer("الاستخدام: /addbalance <user_id> <amount>")
+        return
+
+    target_uid = parts[1].strip()
+    amount = parse_price(parts[2])
+    if amount <= 0:
+        await message.answer("المبلغ يجب أن يكون أكبر من 0.")
+        return
+
+    _, msg = await apply_balance_with_referral(target_uid, amount)
+    await message.answer(msg)
+
+
+@dp.message(Command("addstock"))
+async def cmd_add_stock(message: types.Message):
+    if message.from_user.id not in ADMIN_IDS:
+        return
+    payload = (message.text or "").replace("/addstock", "", 1).strip()
+    parts = [p.strip() for p in payload.split("|")]
+    if len(parts) != 3:
+        await message.answer("الاستخدام: /addstock اسم_الصنف | السعر | الايميل")
+        return
+
+    item_name, price_raw, email_val = parts
+    price = parse_price(price_raw)
+    async with sheets_lock:
+        STOCK_WS.append_row([item_name, f"{price:.2f}", email_val, "available"])
+    await message.answer(f"✅ تمت إضافة {item_name} ({price:.2f}$) إلى المخزون.")
+
+
+@dp.message()
+async def handle_pending_proof_or_fallback(message: types.Message):
+    uid = message.from_user.id
+    text_body = (message.caption or message.text or "").strip()
+
+    # 1) إذا كان الأدمن يكتب المبلغ لطلب شام كاش محدد
+    if uid in ADMIN_IDS and uid in admin_waiting_amount:
+        req_id = admin_waiting_amount.pop(uid)
+        req = pending_sham_requests.get(req_id)
+        if not req or req["status"] != "pending":
+            await message.answer("هذا الطلب أُغلق أو تمت معالجته مسبقاً.")
+            return
+
+        settings = await get_settings()
+        rate = parse_price(settings["usd_rate"]) or 145.0
+        lower_txt = text_body.lower()
+        amount = parse_price(text_body)
+        if ("syp" in lower_txt or "ليرة" in lower_txt or "ل.س" in lower_txt) and rate > 0:
+            amount = round(amount / rate, 2)
+
+        if amount < MIN_DEPOSIT_USD:
+            admin_waiting_amount[uid] = req_id
+            await message.answer(f"❌ المبلغ يجب أن يكون {MIN_DEPOSIT_USD:.2f}$ أو أكثر. أعد الإدخال أو أرسل /cancel.")
+            return
+
+        req["status"] = "approved"
+        ok, msg = await settle_sham_payment(req["tx_id"], req["user_id"], amount, "manual_admin")
+        if not ok:
+            await message.answer(f"❌ {msg}")
+        return
+
+    method = pending_verifications.get(uid)
+    if not method:
+        return
+
+    settings = await get_settings()
+
+    # 2) USDT — تحقق تلقائي
+    if method == "usdt":
+        match = re.search(r"0x[a-fA-F0-9]{64}", text_body)
+        if not match:
+            await message.answer("❌ أرسل TxHash صحيح يبدأ بـ 0x وطوله 66 حرفاً.", link_preview_options=NO_PREVIEW)
+            return
+        tx_hash = match.group(0).lower()
+        if await is_payment_used(tx_hash):
+            await message.answer("❌ تم استخدام رقم العملية هذا مسبقاً.", link_preview_options=NO_PREVIEW)
+            return
+
+        ok, amount, reason = await verify_usdt_bep20_tx(tx_hash, settings["usdt_address"])
+        if not ok:
+            await message.answer(
+                f"❌ فشل التحقق التلقائي: {escape(reason)}",
+                parse_mode="HTML",
+                link_preview_options=NO_PREVIEW,
+            )
+            return
+
+        if amount < MIN_DEPOSIT_USD:
+            await message.answer(
+                f"❌ المبلغ المحوّل (<b>{amount:.2f}$</b>) أقل من الحد الأدنى للإيداع (<b>{MIN_DEPOSIT_USD:.2f}$</b>).",
+                parse_mode="HTML",
+                link_preview_options=NO_PREVIEW,
+            )
+            return
+
+        pending_verifications.pop(uid, None)
+        await mark_payment_used(tx_hash, "usdt", uid, amount)
+        applied, msg = await apply_balance_with_referral(str(uid), amount)
+        if applied:
+            await message.answer(
+                f"✅ <b>تم التحقق التلقائي من USDT (BEP20)!</b>\n"
+                f"💵 المبلغ المضاف: <b>{amount:.2f}$</b>",
+                parse_mode="HTML",
+                link_preview_options=NO_PREVIEW,
+            )
+            for admin_id in ADMIN_IDS:
+                try:
+                    await bot.send_message(
+                        admin_id,
+                        f"🤖 شحن تلقائي USDT: <code>{uid}</code> | {amount:.2f}$ | <code>{tx_hash}</code>",
+                        parse_mode="HTML",
+                        link_preview_options=NO_PREVIEW,
+                    )
+                except Exception:
+                    pass
+        else:
+            await message.answer(msg, link_preview_options=NO_PREVIEW)
+        return
+
+    # 3) شام كاش — تحقق يدوي (إشعار للأدمن لتحديد المبلغ وإرساله)
+    pending_verifications.pop(uid, None)
+    tx_match = re.search(r"[A-Za-z0-9_-]{6,40}", text_body)
+    tx_id = tx_match.group(0).lower() if tx_match else f"photo_{uuid.uuid4().hex[:8]}"
+    photo_id = message.photo[-1].file_id if message.photo else None
+
+    if not text_body and not photo_id:
+        await message.answer("❌ أرسل رقم العملية أو صورة الإشعار.", link_preview_options=NO_PREVIEW)
+        return
+
+    if await is_payment_used(tx_id):
+        await message.answer("❌ تم استخدام رقم العملية هذا مسبقاً.", link_preview_options=NO_PREVIEW)
+        return
+
+    req_id = uuid.uuid4().hex[:10]
+    user_label = format_tg_user_label(message.from_user)
+    pending_sham_requests[req_id] = {
+        "user_id": uid,
+        "user_label": user_label,
+        "tx_id": tx_id,
+        "status": "pending",
+    }
+
+    admin_kb = InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(text="💵 تحديد المبلغ وإرسال", callback_data=f"sc_set:{req_id}"),
+                InlineKeyboardButton(text="❌ رفض", callback_data=f"sc_reject:{req_id}"),
+            ]
+        ]
+    )
+    admin_text = (
+        "🔔 <b>طلب شحن شام كاش (تحقق يدوي)</b>\n"
+        f"👤 المستخدم: <code>{uid}</code> — {user_label}\n"
+        f"🔖 رقم العملية / البيان: <code>{escape(text_body or tx_id)}</code>\n"
+        "اضغط <b>تحديد المبلغ وإرسال</b> ثم اكتب المبلغ ليُضاف ويُبلَّغ المستخدم."
+    )
+
+    for admin_id in ADMIN_IDS:
+        try:
+            if photo_id:
+                await bot.send_photo(
+                    admin_id,
+                    photo=photo_id,
+                    caption=admin_text,
+                    reply_markup=admin_kb,
+                    parse_mode="HTML",
+                )
+            else:
+                await bot.send_message(
+                    admin_id,
+                    admin_text,
+                    reply_markup=admin_kb,
+                    parse_mode="HTML",
+                    link_preview_options=NO_PREVIEW,
+                )
+        except Exception:
+            pass
+
+    await message.answer(
+        "✅ تم إرسال طلبك للمراجعة اليدوية. سيتم إشعارك فور تحديد المبلغ واعتماد الرصيد.",
+        parse_mode="HTML",
+        link_preview_options=NO_PREVIEW,
+    )
+
+
+async def health_check(request):
+    return web.Response(text="OK")
+
+
+async def start_web_server():
+    app = web.Application()
+    app.router.add_get("/", health_check)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    port = int(os.environ.get("PORT", 10000))
+    site = web.TCPSite(runner, "0.0.0.0", port)
+    await site.start()
+
+
+async def run_polling_forever():
+    backoff = 3
+    while True:
+        try:
+            logger.info("Starting Telegram polling... VERIFY_MODE=V2_AND_RPC")
+            await dp.start_polling(bot, allowed_updates=dp.resolve_used_update_types())
+            backoff = 3
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.exception("Polling crashed: %s. Restarting in %s seconds...", exc, backoff)
+            await asyncio.sleep(backoff)
+            backoff = min(backoff * 2, 30)
+
+
+async def main():
+    await start_web_server()
+    await run_polling_forever()
+
+
+if __name__ == "__main__":
+    asyncio.run(main())
+
 
 
 
