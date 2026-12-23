@@ -4,6 +4,7 @@ import logging
 import os
 import re
 from html import escape
+import aiohttp
 from aiohttp import web
 import gspread
 from google.oauth2.service_account import Credentials
@@ -25,6 +26,10 @@ logger = logging.getLogger("alaa_bot")
 API_TOKEN = os.environ["API_TOKEN"]
 SPREADSHEET_ID = os.environ["SPREADSHEET_ID"]
 CREDS_JSON = os.environ["GOOGLE_CREDENTIALS_JSON"]
+BSCSCAN_API_KEY = os.environ.get("BSCSCAN_API_KEY", "").strip()
+
+USDT_BEP20_CONTRACT = "0x55d398326f99059fF775485246999027B3197955".lower()
+USDT_DECIMALS = 18
 
 ADMIN_IDS = {
     int(x.strip())
@@ -100,7 +105,7 @@ def get_or_create_ws(title: str, headers: list[str]):
     try:
         ws = spreadsheet.worksheet(title)
     except gspread.WorksheetNotFound:
-        ws = spreadsheet.add_worksheet(title=title, rows=500, cols=10)
+        ws = spreadsheet.add_worksheet(title=title, rows=800, cols=10)
         ws.append_row(headers)
     values = ws.get_all_values()
     if not values:
@@ -115,16 +120,17 @@ def init_sheets():
     stock_ws = get_or_create_ws("Stock", ["item_name", "price", "email", "status"])
     orders_ws = get_or_create_ws("Orders", ["user_id", "item_name", "price", "email"])
     settings_ws = get_or_create_ws("Settings", ["key", "value"])
+    used_ws = get_or_create_ws("UsedPayments", ["ref_key", "method", "user_id", "amount"])
 
     existing_keys = {r[0].strip() for r in settings_ws.get_all_values()[1:] if r and r[0].strip()}
     for k, v in DEFAULT_SETTINGS.items():
         if k not in existing_keys:
             settings_ws.append_row([k, v])
 
-    return users_ws, stock_ws, orders_ws, settings_ws
+    return users_ws, stock_ws, orders_ws, settings_ws, used_ws
 
 
-USERS_WS, STOCK_WS, ORDERS_WS, SETTINGS_WS = init_sheets()
+USERS_WS, STOCK_WS, ORDERS_WS, SETTINGS_WS, USED_WS = init_sheets()
 
 
 def parse_price(raw: str) -> float:
@@ -145,6 +151,18 @@ async def get_settings() -> dict[str, str]:
             if key in DEFAULT_SETTINGS:
                 data[key] = r[1].strip()
     return data
+
+
+async def is_payment_used(ref_key: str) -> bool:
+    norm = ref_key.strip().lower()
+    async with sheets_lock:
+        rows = USED_WS.get_all_values()[1:]
+    return any(r and r[0].strip().lower() == norm for r in rows)
+
+
+async def mark_payment_used(ref_key: str, method: str, uid: int, amount: float):
+    async with sheets_lock:
+        USED_WS.append_row([ref_key.strip().lower(), method, str(uid), f"{amount:.2f}"])
 
 
 async def get_or_create_user(user: types.User, ref_by: str = "") -> dict:
@@ -233,6 +251,59 @@ async def apply_balance_with_referral(target_uid: str, amount: float) -> tuple[b
                     break
 
         return True, f"✅ تم شحن {amount:.2f}$ للحساب {target_uid}. الرصيد الجديد: {new_bal:.2f}${bonus_msg}"
+
+
+async def verify_usdt_bep20_tx(tx_hash: str, expected_address: str) -> tuple[bool, float, str]:
+    tx_hash = tx_hash.strip().lower()
+    expected_address = expected_address.strip().lower()
+    if not re.fullmatch(r"0x[a-f0-9]{64}", tx_hash):
+        return False, 0.0, "صيغة رقم العملية (TxHash) غير صحيحة."
+
+    params = {
+        "module": "proxy",
+        "action": "eth_getTransactionReceipt",
+        "txhash": tx_hash,
+    }
+    if BSCSCAN_API_KEY:
+        params["apikey"] = BSCSCAN_API_KEY
+
+    try:
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=12)) as session:
+            async with session.get("https://api.bscscan.com/api", params=params) as resp:
+                data = await resp.json()
+    except Exception as exc:
+        return False, 0.0, f"تعذر الاتصال بشبكة BSC حالياً: {exc}"
+
+    receipt = data.get("result")
+    if not isinstance(receipt, dict):
+        return False, 0.0, "لم يتم العثور على العملية أو أنها ما زالت قيد التأكيد."
+
+    if receipt.get("status") != "0x1":
+        return False, 0.0, "العملية فشلت أو لم تُؤكد على الشبكة."
+
+    transfer_topic = "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef"
+    total_usdt = 0.0
+
+    for log in receipt.get("logs", []):
+        contract = (log.get("address") or "").lower()
+        topics = log.get("topics") or []
+        if contract != USDT_BEP20_CONTRACT or len(topics) < 3:
+            continue
+        if topics[0].lower() != transfer_topic:
+            continue
+        to_addr = "0x" + topics[2][-40:].lower()
+        if to_addr == expected_address:
+            raw_val = log.get("data", "0x0")
+            try:
+                amount = int(raw_val, 16) / (10**USDT_DECIMALS)
+                total_usdt += amount
+            except ValueError:
+                pass
+
+    if total_usdt <= 0:
+        return False, 0.0, "العملية لا تحتوي على تحويل USDT BEP20 إلى عنوان المتجر."
+
+    return True, round(total_usdt, 4), "تم التحقق تلقائياً من الشبكة."
 
 
 @dp.message(CommandStart())
@@ -451,11 +522,11 @@ async def show_usdt(callback: types.CallbackQuery):
 async def ask_payment_proof(callback: types.CallbackQuery):
     method = callback.data.split(":", 1)[1]
     pending_verifications[callback.from_user.id] = method
-    method_label = "شام كاش" if method == "sham_cash" else "USDT"
-    await callback.message.answer(
-        f"🧾 أرسل الآن <b>رقم العملية</b> أو <b>صورة إشعار التحويل</b> ({method_label}) مع ذكر المبلغ للتحقق من دفعتك.",
-        parse_mode="HTML",
-    )
+    if method == "usdt":
+        msg = "🪙 أرسل الآن <b>TxHash (رقم العملية على BEP20)</b> للتحقق التلقائي وإضافة الرصيد فوراً."
+    else:
+        msg = "💳 أرسل الآن <b>رقم العملية</b> (والمبلغ) أو <b>صورة الإيصال</b> للتحقق من دفعة شام كاش."
+    await callback.message.answer(msg, parse_mode="HTML")
     await callback.answer()
 
 
@@ -464,9 +535,19 @@ async def admin_approve_payment(callback: types.CallbackQuery):
     if callback.from_user.id not in ADMIN_IDS:
         await callback.answer("غير مصرح.", show_alert=True)
         return
-    _, target_uid, amount_raw = callback.data.split(":")
-    amount = parse_price(amount_raw)
+    parts = callback.data.split(":")
+    target_uid = parts[1]
+    amount = parse_price(parts[2])
+    ref_key = parts[3] if len(parts) > 3 else ""
+
+    if ref_key and await is_payment_used(ref_key):
+        await callback.answer("تم استخدام رقم العملية هذا مسبقاً.", show_alert=True)
+        return
+
     ok, msg = await apply_balance_with_referral(target_uid, amount)
+    if ok and ref_key:
+        await mark_payment_used(ref_key, "sham_cash", int(target_uid), amount)
+
     await callback.message.answer(msg)
     if ok:
         try:
@@ -594,7 +675,7 @@ async def cmd_add_balance(message: types.Message):
         await message.answer("المبلغ يجب أن يكون أكبر من 0.")
         return
 
-    _, msg = await apply_balance_with_referral(target_uid, amount)
+    ok, msg = await apply_balance_with_referral(target_uid, amount)
     await message.answer(msg)
 
 
@@ -618,35 +699,79 @@ async def cmd_add_stock(message: types.Message):
 @dp.message()
 async def handle_pending_proof_or_fallback(message: types.Message):
     uid = message.from_user.id
-    method = pending_verifications.pop(uid, None)
+    method = pending_verifications.get(uid)
     if not method:
         return
 
     settings = await get_settings()
     rate = parse_price(settings["usd_rate"]) or 145.0
-    method_label = "شام كاش" if method == "sham_cash" else "USDT"
-    text_body = message.caption or message.text or "(صورة بدون نص)"
+    text_body = (message.caption or message.text or "").strip()
+
+    if method == "usdt":
+        match = re.search(r"0x[a-fA-F0-9]{64}", text_body)
+        if not match:
+            await message.answer("❌ أرسل TxHash صحيح يبدأ بـ 0x وطوله 66 حرفاً.")
+            return
+        tx_hash = match.group(0).lower()
+        if await is_payment_used(tx_hash):
+            await message.answer("❌ تم استخدام رقم العملية هذا مسبقاً.")
+            return
+
+        ok, amount, reason = await verify_usdt_bep20_tx(tx_hash, settings["usdt_address"])
+        if not ok:
+            await message.answer(f"❌ فشل التحقق التلقائي: {escape(reason)}", parse_mode="HTML")
+            return
+
+        pending_verifications.pop(uid, None)
+        await mark_payment_used(tx_hash, "usdt", uid, amount)
+        applied, msg = await apply_balance_with_referral(str(uid), amount)
+        if applied:
+            await message.answer(
+                f"✅ <b>تم التحقق التلقائي من USDT (BEP20)!</b>\n"
+                f"💵 المبلغ المضاف: <b>{amount:.2f}$</b>",
+                parse_mode="HTML",
+            )
+            for admin_id in ADMIN_IDS:
+                try:
+                    await bot.send_message(admin_id, f"🤖 شحن تلقائي USDT: <code>{uid}</code> | {amount:.2f}$ | <code>{tx_hash}</code>", parse_mode="HTML")
+                except Exception:
+                    pass
+        else:
+            await message.answer(msg)
+        return
+
+    # شام كاش: منع التكرار + إرسال للأدمن مع زر تأكيد سريع
+    pending_verifications.pop(uid, None)
+    ref_match = re.search(r"[A-Za-z0-9_-]{6,40}", text_body)
+    ref_key = ref_match.group(0).lower() if ref_match else ""
+    if ref_key and await is_payment_used(ref_key):
+        await message.answer("❌ تم استخدام رقم العملية هذا مسبقاً.")
+        return
+
     detected_amount = parse_price(text_body)
-    if method == "sham_cash" and detected_amount > rate * 2:
+    if detected_amount > rate * 2:
         detected_amount = round(detected_amount / rate, 2)
     if detected_amount <= 0:
         detected_amount = 1.0
 
+    safe_ref = ref_key[:24] if ref_key else "none"
     admin_kb = InlineKeyboardMarkup(
         inline_keyboard=[
             [
-                InlineKeyboardButton(text=f"✅ تأكيد ({detected_amount:.2f}$)", callback_data=f"pay_ok:{uid}:{detected_amount:.2f}"),
+                InlineKeyboardButton(
+                    text=f"✅ تأكيد ({detected_amount:.2f}$)",
+                    callback_data=f"pay_ok:{uid}:{detected_amount:.2f}:{safe_ref}",
+                ),
                 InlineKeyboardButton(text="❌ رفض", callback_data=f"pay_no:{uid}"),
             ]
         ]
     )
 
     info_text = (
-        "🧾 <b>طلب تحقق من دفع جديد</b>\n"
-        f"💳 الطريقة: <b>{escape(method_label)}</b>\n"
+        "🧾 <b>طلب تحقق من دفع شام كاش</b>\n"
         f"👤 المستخدم: <code>{uid}</code> (@{escape(message.from_user.username or 'none')})\n"
         f"💱 سعر الصرف: {rate:.0f} ليرة/$\n"
-        f"📝 التفاصيل: {escape(text_body)}"
+        f"📝 التفاصيل: {escape(text_body or '(صورة بدون نص)')}"
     )
 
     for admin_id in ADMIN_IDS:
@@ -664,7 +789,7 @@ async def handle_pending_proof_or_fallback(message: types.Message):
         except Exception:
             pass
 
-    await message.answer("✅ تم إرسال إشعار الدفع إلى الإدارة، سيتم التحقق وإضافة الرصيد قريباً.")
+    await message.answer("✅ تم إرسال إشعار شام كاش إلى الإدارة، سيتم التأكيد وإضافة الرصيد قريباً.")
 
 
 async def health_check(request):
@@ -703,6 +828,7 @@ async def main():
 
 if __name__ == "__main__":
     asyncio.run(main())
+
 
 
 
