@@ -874,6 +874,64 @@ async def cmd_add_stock(message: types.Message):
     await message.answer(f"✅ تمت إضافة {item_name} ({price:.2f}$) إلى المخزون.")
 
 
+@dp.message(Command("broadcast"))
+async def cmd_broadcast(message: types.Message):
+    if message.from_user.id not in ADMIN_IDS:
+        return
+
+    raw_text = (message.text or "").replace("/broadcast", "", 1).strip()
+    photo_id = None
+    if message.reply_to_message and message.reply_to_message.photo:
+        photo_id = message.reply_to_message.photo[-1].file_id
+        if not raw_text:
+            raw_text = (message.reply_to_message.caption or message.reply_to_message.text or "").strip()
+
+    if not raw_text and not photo_id:
+        await message.answer(
+            "الاستخدام:\n"
+            "• <code>/broadcast نورتونا! البوت عاد للعمل</code>\n"
+            "• أو رد على صورة واكتب <code>/broadcast النص</code>",
+            parse_mode="HTML",
+        )
+        return
+
+    async with sheets_lock:
+        rows = USERS_WS.get_all_values()[1:]
+
+    user_ids = [int(r[0].strip()) for r in rows if r and r[0].strip().isdigit()]
+    if not user_ids:
+        await message.answer("❌ لا يوجد مستخدمون في ورقة Users.")
+        return
+
+    sent = 0
+    failed = 0
+    for uid in user_ids:
+        try:
+            if photo_id:
+                await bot.send_photo(
+                    uid,
+                    photo=photo_id,
+                    caption=escape(raw_text) if raw_text else None,
+                    parse_mode="HTML",
+                )
+            else:
+                await bot.send_message(
+                    uid,
+                    escape(raw_text),
+                    parse_mode="HTML",
+                    link_preview_options=NO_PREVIEW,
+                )
+            sent += 1
+            await asyncio.sleep(0.05)
+        except Exception:
+            failed += 1
+
+    await message.answer(
+        f"✅ انتهى البث.\n• وصل: <b>{sent}</b>\n• فشل: <b>{failed}</b>",
+        parse_mode="HTML",
+    )
+
+
 @dp.message()
 async def handle_pending_proof_or_fallback(message: types.Message):
     uid = message.from_user.id
@@ -1158,6 +1216,7 @@ async def main():
 
 if __name__ == "__main__":
     asyncio.run(main())
+
 
 
 
