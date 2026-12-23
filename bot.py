@@ -41,6 +41,7 @@ gc = gspread.authorize(creds)
 spreadsheet = gc.open_by_key(SPREADSHEET_ID)
 
 sheets_lock = asyncio.Lock()
+pending_verifications: set[int] = set()
 
 bot = Bot(token=API_TOKEN)
 dp = Dispatcher()
@@ -61,7 +62,8 @@ DEFAULT_SETTINGS = {
     "sham_cash_address": "18a4c2941387daeaf0256639ffc705e8",
     "usdt_network": "BEP20",
     "usdt_address": "0xd22ccb682b5a8f1dbf6152882673b0130620cb11",
-    "payment_methods": "بعد التحويل على شام كاش أو USDT (BEP20)، أرسل رقم العملية أو صورة الإيصال للدعم الفني.",
+    "usd_rate": "145",
+    "payment_methods": "بعد التحويل على شام كاش أو USDT (BEP20)، اضغط على زر تحقق من الدفع وأرسل رقم العملية أو صورة الإيصال.",
     "ref_percent": "5",
     "old_email_price": "0.60",
     "new_good_price": "0.45",
@@ -189,6 +191,46 @@ def classify_category(item_name: str) -> str:
     if "قديم" in name or "old" in name:
         return "old"
     return "new_normal"
+
+
+async def apply_balance_with_referral(target_uid: str, amount: float) -> tuple[bool, str]:
+    async with sheets_lock:
+        settings_rows = SETTINGS_WS.get_all_values()[1:]
+        ref_pct = 5.0
+        for r in settings_rows:
+            if len(r) >= 2 and r[0].strip() == "ref_percent":
+                ref_pct = parse_price(r[1])
+                break
+
+        rows = USERS_WS.get_all_values()
+        target_row_idx = None
+        target_bal = 0.0
+        ref_by = ""
+
+        for idx, r in enumerate(rows[1:], start=2):
+            if r and r[0].strip() == target_uid:
+                target_row_idx = idx
+                target_bal = parse_price(r[2]) if len(r) > 2 else 0.0
+                ref_by = r[3].strip() if len(r) > 3 else ""
+                break
+
+        if target_row_idx is None:
+            return False, "❌ المستخدم غير موجود في ورقة Users."
+
+        new_bal = target_bal + amount
+        USERS_WS.update_cell(target_row_idx, 3, f"{new_bal:.2f}")
+
+        bonus_msg = ""
+        if ref_by and ref_pct > 0:
+            bonus = (amount * ref_pct) / 100.0
+            for idx, r in enumerate(rows[1:], start=2):
+                if r and r[0].strip() == ref_by:
+                    ref_bal = parse_price(r[5]) if len(r) > 5 else 0.0
+                    USERS_WS.update_cell(idx, 6, f"{ref_bal + bonus:.2f}")
+                    bonus_msg = f"\n🎁 تمت إضافة عمولة إحالة {bonus:.2f}$ ({ref_pct:.0f}%) إلى رصيد إحالات {ref_by}."
+                    break
+
+        return True, f"✅ تم شحن {amount:.2f}$ للحساب {target_uid}. الرصيد الجديد: {new_bal:.2f}${bonus_msg}"
 
 
 @dp.message(CommandStart())
@@ -349,19 +391,69 @@ async def topup_info(message: types.Message):
     sham = escape(settings["sham_cash_address"])
     usdt = escape(settings["usdt_address"])
     net = escape(settings["usdt_network"])
+    rate = parse_price(settings["usd_rate"]) or 145.0
     methods = escape(settings["payment_methods"])
     support = escape(settings["support_username"])
+
+    kb = InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text="✅ تحقق من الدفع", callback_data="verify_payment")]
+        ]
+    )
 
     await message.answer(
         "💳 <b>شحن الرصيد وطرق الدفع</b>\n"
         "<i>اضغط على العنوان لنسخه</i>\n\n"
         f"🏦 شام كاش (ShamCash):\n<code>{sham}</code>\n\n"
         f"🪙 USDT ({net}):\n<code>{usdt}</code>\n\n"
+        f"💱 سعر الصرف: <b>1$ = {rate:.0f} ليرة</b>\n"
         f"{methods}\n\n"
         f"رقم حسابك: <code>{message.from_user.id}</code>\n"
         f"الدعم الفني: <code>{support}</code>",
+        reply_markup=kb,
         parse_mode="HTML",
     )
+
+
+@dp.callback_query(F.data == "verify_payment")
+async def ask_payment_proof(callback: types.CallbackQuery):
+    pending_verifications.add(callback.from_user.id)
+    await callback.message.answer(
+        "🧾 أرسل الآن <b>رقم العملية</b> أو <b>صورة إشعار التحويل</b> مع ذكر المبلغ للتحقق من دفعتك.",
+        parse_mode="HTML",
+    )
+    await callback.answer()
+
+
+@dp.callback_query(F.data.startswith("pay_ok:"))
+async def admin_approve_payment(callback: types.CallbackQuery):
+    if callback.from_user.id not in ADMIN_IDS:
+        await callback.answer("غير مصرح.", show_alert=True)
+        return
+    _, target_uid, amount_raw = callback.data.split(":")
+    amount = parse_price(amount_raw)
+    ok, msg = await apply_balance_with_referral(target_uid, amount)
+    await callback.message.answer(msg)
+    if ok:
+        try:
+            await bot.send_message(int(target_uid), f"✅ تم تأكيد دفعتك وإضافة <b>{amount:.2f}$</b> إلى رصيدك!", parse_mode="HTML")
+        except Exception:
+            pass
+    await callback.answer()
+
+
+@dp.callback_query(F.data.startswith("pay_no:"))
+async def admin_reject_payment(callback: types.CallbackQuery):
+    if callback.from_user.id not in ADMIN_IDS:
+        await callback.answer("غير مصرح.", show_alert=True)
+        return
+    target_uid = callback.data.split(":", 1)[1]
+    await callback.message.answer(f"❌ تم رفض إشعار الدفع للمستخدم {target_uid}.")
+    try:
+        await bot.send_message(int(target_uid), "❌ لم يتم تأكيد التحويل بعد، يرجى مراجعة الدعم الفني.")
+    except Exception:
+        pass
+    await callback.answer()
 
 
 @dp.message(F.text == "👤 حسابي وسجلي الشامل")
@@ -464,46 +556,8 @@ async def cmd_add_balance(message: types.Message):
         await message.answer("المبلغ يجب أن يكون أكبر من 0.")
         return
 
-    async with sheets_lock:
-        settings_rows = SETTINGS_WS.get_all_values()[1:]
-        ref_pct = 5.0
-        for r in settings_rows:
-            if len(r) >= 2 and r[0].strip() == "ref_percent":
-                ref_pct = parse_price(r[1])
-                break
-
-        rows = USERS_WS.get_all_values()
-        target_row_idx = None
-        target_bal = 0.0
-        ref_by = ""
-
-        for idx, r in enumerate(rows[1:], start=2):
-            if r and r[0].strip() == target_uid:
-                target_row_idx = idx
-                target_bal = parse_price(r[2]) if len(r) > 2 else 0.0
-                ref_by = r[3].strip() if len(r) > 3 else ""
-                break
-
-        if target_row_idx is None:
-            await message.answer("❌ المستخدم غير موجود في ورقة Users.")
-            return
-
-        new_bal = target_bal + amount
-        USERS_WS.update_cell(target_row_idx, 3, f"{new_bal:.2f}")
-
-        bonus_msg = ""
-        if ref_by and ref_pct > 0:
-            bonus = (amount * ref_pct) / 100.0
-            for idx, r in enumerate(rows[1:], start=2):
-                if r and r[0].strip() == ref_by:
-                    ref_bal = parse_price(r[5]) if len(r) > 5 else 0.0
-                    USERS_WS.update_cell(idx, 6, f"{ref_bal + bonus:.2f}")
-                    bonus_msg = f"\n🎁 تمت إضافة عمولة إحالة {bonus:.2f}$ ({ref_pct:.0f}%) إلى رصيد إحالات {ref_by}."
-                    break
-
-    await message.answer(
-        f"✅ تم شحن {amount:.2f}$ للحساب {target_uid}. الرصيد الجديد: {new_bal:.2f}${bonus_msg}"
-    )
+    _, msg = await apply_balance_with_referral(target_uid, amount)
+    await message.answer(msg)
 
 
 @dp.message(Command("addstock"))
@@ -521,6 +575,61 @@ async def cmd_add_stock(message: types.Message):
     async with sheets_lock:
         STOCK_WS.append_row([item_name, f"{price:.2f}", email_val, "available"])
     await message.answer(f"✅ تمت إضافة {item_name} ({price:.2f}$) إلى المخزون.")
+
+
+@dp.message(F.from_user.id.in_(pending_verifications) if pending_verifications else F.text == "__none__")
+async def receive_payment_proof_unused(message: types.Message):
+    pass
+
+
+@dp.message()
+async def handle_pending_proof_or_fallback(message: types.Message):
+    uid = message.from_user.id
+    if uid not in pending_verifications:
+        return
+    pending_verifications.discard(uid)
+
+    settings = await get_settings()
+    rate = parse_price(settings["usd_rate"]) or 145.0
+    text_body = message.caption or message.text or "(صورة بدون نص)"
+    detected_amount = parse_price(text_body)
+    if detected_amount > rate * 2:
+        detected_amount = round(detected_amount / rate, 2)
+    if detected_amount <= 0:
+        detected_amount = 1.0
+
+    admin_kb = InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(text=f"✅ تأكيد ({detected_amount:.2f}$)", callback_data=f"pay_ok:{uid}:{detected_amount:.2f}"),
+                InlineKeyboardButton(text="❌ رفض", callback_data=f"pay_no:{uid}"),
+            ]
+        ]
+    )
+
+    info_text = (
+        "🧾 <b>طلب تحقق من دفع جديد</b>\n"
+        f"👤 المستخدم: <code>{uid}</code> (@{escape(message.from_user.username or 'none')})\n"
+        f"💱 سعر الصرف: {rate:.0f} ليرة/$\n"
+        f"📝 التفاصيل: {escape(text_body)}"
+    )
+
+    for admin_id in ADMIN_IDS:
+        try:
+            if message.photo:
+                await bot.send_photo(
+                    admin_id,
+                    photo=message.photo[-1].file_id,
+                    caption=info_text,
+                    reply_markup=admin_kb,
+                    parse_mode="HTML",
+                )
+            else:
+                await bot.send_message(admin_id, info_text, reply_markup=admin_kb, parse_mode="HTML")
+        except Exception:
+            pass
+
+    await message.answer("✅ تم إرسال إشعار الدفع إلى الإدارة، سيتم التحقق وإضافة الرصيد قريباً.")
 
 
 async def health_check(request):
@@ -559,6 +668,7 @@ async def main():
 
 if __name__ == "__main__":
     asyncio.run(main())
+
 
 
 
