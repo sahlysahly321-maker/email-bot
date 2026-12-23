@@ -32,6 +32,7 @@ ETHERSCAN_API_KEY = os.environ.get("ETHERSCAN_API_KEY", "").strip()
 
 USDT_BEP20_CONTRACT = "0x55d398326f99059fF775485246999027B3197955".lower()
 USDT_DECIMALS = 18
+MIN_DEPOSIT_USD = 0.25
 NO_PREVIEW = LinkPreviewOptions(is_disabled=True)
 
 ADMIN_IDS = {
@@ -58,7 +59,7 @@ main_menu = ReplyKeyboardMarkup(
     keyboard=[
         [KeyboardButton(text="📧 قائمة الإيميلات والمخزن")],
         [KeyboardButton(text="💳 شحن الرصيد وطرق الدفع")],
-        [KeyboardButton(text="👤 حسابي وسجلي الشامل")],
+        [KeyboardButton(text="👤 حسابي")],
         [KeyboardButton(text="🎁 نظام الإحالة والمكافآت")],
         [KeyboardButton(text="🛠 الدعم الفني")],
     ],
@@ -144,6 +145,13 @@ def parse_price(raw: str) -> float:
         return 0.0
 
 
+def format_tg_user_label(user: types.User) -> str:
+    name = (user.full_name or "").strip()
+    if user.username:
+        return f"{escape(name or 'مستخدم')} (@{escape(user.username)})"
+    return escape(name or "مستخدم")
+
+
 async def get_settings() -> dict[str, str]:
     async with sheets_lock:
         rows = SETTINGS_WS.get_all_values()[1:]
@@ -178,6 +186,8 @@ async def get_or_create_user(user: types.User, ref_by: str = "") -> dict:
                 orders_count = int(row[4]) if len(row) > 4 and row[4].strip().isdigit() else 0
                 ref_val = row[3].strip() if len(row) > 3 else ""
                 ref_balance = parse_price(row[5]) if len(row) > 5 else 0.0
+                if user.username and (len(row) < 2 or row[1].strip() != user.username):
+                    USERS_WS.update_cell(idx, 2, user.username)
                 return {
                     "row": idx,
                     "user_id": uid,
@@ -217,9 +227,12 @@ def classify_category(item_name: str) -> str:
 
 
 async def apply_balance_with_referral(target_uid: str, amount: float) -> tuple[bool, str]:
+    ref_notify_uid: int | None = None
+    ref_bonus = 0.0
+    ref_pct = 5.0
+
     async with sheets_lock:
         settings_rows = SETTINGS_WS.get_all_values()[1:]
-        ref_pct = 5.0
         for r in settings_rows:
             if len(r) >= 2 and r[0].strip() == "ref_percent":
                 ref_pct = parse_price(r[1])
@@ -251,9 +264,22 @@ async def apply_balance_with_referral(target_uid: str, amount: float) -> tuple[b
                     ref_bal = parse_price(r[5]) if len(r) > 5 else 0.0
                     USERS_WS.update_cell(idx, 6, f"{ref_bal + bonus:.2f}")
                     bonus_msg = f"\n🎁 تمت إضافة عمولة إحالة {bonus:.2f}$ ({ref_pct:.0f}%) إلى رصيد إحالات {ref_by}."
+                    if ref_by.isdigit():
+                        ref_notify_uid = int(ref_by)
+                        ref_bonus = bonus
                     break
 
-        return True, f"✅ تم شحن {amount:.2f}$ للحساب {target_uid}. الرصيد الجديد: {new_bal:.2f}${bonus_msg}"
+    if ref_notify_uid and ref_bonus > 0:
+        try:
+            await bot.send_message(
+                ref_notify_uid,
+                f"🎁 وصلك <b>{ref_bonus:.2f}$</b> عمولة إحالة ({ref_pct:.0f}%) من شحن رصيد أحد المدعوين.",
+                parse_mode="HTML",
+            )
+        except Exception:
+            pass
+
+    return True, f"✅ تم شحن {amount:.2f}$ للحساب {target_uid}. الرصيد الجديد: {new_bal:.2f}${bonus_msg}"
 
 
 async def safe_json_get(session: aiohttp.ClientSession, url: str, params: dict) -> dict | None:
@@ -295,7 +321,6 @@ async def verify_usdt_bep20_tx(tx_hash: str, expected_address: str) -> tuple[boo
     api_key = ETHERSCAN_API_KEY or BSCSCAN_API_KEY
 
     async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=15)) as session:
-        # 1) Etherscan API V2 (BSC chainid=56)
         if api_key:
             params = {
                 "chainid": "56",
@@ -308,7 +333,6 @@ async def verify_usdt_bep20_tx(tx_hash: str, expected_address: str) -> tuple[boo
             if data and isinstance(data.get("result"), dict):
                 receipt = data["result"]
 
-        # 2) Direct BSC RPC fallback (no V1 endpoints)
         if receipt is None:
             rpc_urls = [
                 "https://bsc-dataseed.binance.org/",
@@ -517,7 +541,11 @@ async def topup_menu(message: types.Message):
             [InlineKeyboardButton(text="🪙 عملات رقمية USDT", callback_data="pay_method:usdt")],
         ]
     )
-    await message.answer("💳 اختر طريقة الدفع:", reply_markup=kb)
+    await message.answer(
+        f"💳 اختر طريقة الدفع (الحد الأدنى للإيداع <b>{MIN_DEPOSIT_USD:.2f}$</b>):",
+        reply_markup=kb,
+        parse_mode="HTML",
+    )
 
 
 @dp.callback_query(F.data == "pay_method:sham_cash")
@@ -537,6 +565,7 @@ async def show_sham_cash(callback: types.CallbackQuery):
         "<i>اضغط على العنوان لنسخه</i>\n\n"
         f"العنوان:\n<code>{sham}</code>\n\n"
         f"💱 سعر الصرف: <b>1$ = {rate:.0f} ليرة</b>\n"
+        f"💵 الحد الأدنى للإيداع: <b>{MIN_DEPOSIT_USD:.2f}$</b>\n"
         f"رقم حسابك: <code>{callback.from_user.id}</code>\n"
         f"الدعم الفني: <code>{support}</code>",
         reply_markup=kb,
@@ -562,6 +591,7 @@ async def show_usdt(callback: types.CallbackQuery):
         f"🪙 <b>شحن عبر عملات رقمية USDT ({net})</b>\n"
         "<i>اضغط على العنوان لنسخه</i>\n\n"
         f"العنوان:\n<code>{usdt}</code>\n\n"
+        f"💵 الحد الأدنى للإيداع: <b>{MIN_DEPOSIT_USD:.2f}$</b>\n"
         f"رقم حسابك: <code>{callback.from_user.id}</code>\n"
         f"الدعم الفني: <code>{support}</code>",
         reply_markup=kb,
@@ -576,9 +606,15 @@ async def ask_payment_proof(callback: types.CallbackQuery):
     method = callback.data.split(":", 1)[1]
     pending_verifications[callback.from_user.id] = method
     if method == "usdt":
-        msg = "🪙 أرسل الآن <b>TxHash (رقم العملية على BEP20)</b> للتحقق التلقائي وإضافة الرصيد فوراً."
+        msg = (
+            "🪙 أرسل الآن <b>TxHash (رقم العملية على BEP20)</b> للتحقق التلقائي وإضافة الرصيد فوراً.\n"
+            f"الحد الأدنى للإيداع: <b>{MIN_DEPOSIT_USD:.2f}$</b>."
+        )
     else:
-        msg = "💳 أرسل الآن <b>رقم العملية</b> (والمبلغ) أو <b>صورة الإيصال</b> للتحقق من دفعة شام كاش."
+        msg = (
+            "💳 أرسل الآن <b>رقم العملية</b> (والمبلغ) أو <b>صورة الإيصال</b> للتحقق من دفعة شام كاش.\n"
+            f"الحد الأدنى للإيداع: <b>{MIN_DEPOSIT_USD:.2f}$</b>."
+        )
     await callback.message.answer(msg, parse_mode="HTML", link_preview_options=NO_PREVIEW)
     await callback.answer()
 
@@ -592,6 +628,10 @@ async def admin_approve_payment(callback: types.CallbackQuery):
     target_uid = parts[1]
     amount = parse_price(parts[2])
     ref_key = parts[3] if len(parts) > 3 else ""
+
+    if amount < MIN_DEPOSIT_USD:
+        await callback.answer(f"الحد الأدنى للإيداع هو {MIN_DEPOSIT_USD:.2f}$.", show_alert=True)
+        return
 
     if ref_key and ref_key != "none" and await is_payment_used(ref_key):
         await callback.answer("تم استخدام رقم العملية هذا مسبقاً.", show_alert=True)
@@ -628,11 +668,10 @@ async def admin_reject_payment(callback: types.CallbackQuery):
     await callback.answer()
 
 
-@dp.message(F.text == "👤 حسابي وسجلي الشامل")
+@dp.message(F.text == "👤 حسابي")
 async def my_account(message: types.Message):
     user_data = await get_or_create_user(message.from_user)
-    async with sheets_lock:
-        orders = [r for r in ORDERS_WS.get_all_values()[1:] if r and r[0].strip() == str(message.from_user.id)]
+    user_label = format_tg_user_label(message.from_user)
 
     kb = None
     if user_data["ref_balance"] > 0:
@@ -643,13 +682,13 @@ async def my_account(message: types.Message):
         )
 
     await message.answer(
-        "👤 <b>حسابي وسجلي الشامل</b>\n\n"
-        f"🆔 المعرف: <code>{message.from_user.id}</code>\n"
+        "👤 <b>حسابي</b>\n\n"
+        f"🆔 المعرف: <code>{message.from_user.id}</code> — {user_label}\n"
         f"💰 الرصيد: <b>{user_data['balance']:.2f}$</b>\n"
-        f"🎁 أرباح الإحالة: <b>{user_data['ref_balance']:.2f}$</b>\n"
-        f"🛒 عدد الطلبات: <b>{len(orders)}</b>",
+        f"🎁 أرباح الإحالة: <b>{user_data['ref_balance']:.2f}$</b>",
         reply_markup=kb,
         parse_mode="HTML",
+        link_preview_options=NO_PREVIEW,
     )
 
 
@@ -781,6 +820,14 @@ async def handle_pending_proof_or_fallback(message: types.Message):
             )
             return
 
+        if amount < MIN_DEPOSIT_USD:
+            await message.answer(
+                f"❌ المبلغ المحوّل (<b>{amount:.2f}$</b>) أقل من الحد الأدنى للإيداع (<b>{MIN_DEPOSIT_USD:.2f}$</b>).",
+                parse_mode="HTML",
+                link_preview_options=NO_PREVIEW,
+            )
+            return
+
         pending_verifications.pop(uid, None)
         await mark_payment_used(tx_hash, "usdt", uid, amount)
         applied, msg = await apply_balance_with_referral(str(uid), amount)
@@ -815,8 +862,8 @@ async def handle_pending_proof_or_fallback(message: types.Message):
     detected_amount = parse_price(text_body)
     if detected_amount > rate * 2:
         detected_amount = round(detected_amount / rate, 2)
-    if detected_amount <= 0:
-        detected_amount = 1.0
+    if detected_amount < MIN_DEPOSIT_USD:
+        detected_amount = MIN_DEPOSIT_USD
 
     safe_ref = ref_key[:24] if ref_key else "none"
     admin_kb = InlineKeyboardMarkup(
@@ -831,9 +878,10 @@ async def handle_pending_proof_or_fallback(message: types.Message):
         ]
     )
 
+    user_label = format_tg_user_label(message.from_user)
     info_text = (
         "🧾 <b>طلب تحقق من دفع شام كاش</b>\n"
-        f"👤 المستخدم: <code>{uid}</code> (@{escape(message.from_user.username or 'none')})\n"
+        f"👤 المستخدم: <code>{uid}</code> — {user_label}\n"
         f"💱 سعر الصرف: {rate:.0f} ليرة/$\n"
         f"📝 التفاصيل: {escape(text_body or '(صورة بدون نص)')}"
     )
@@ -892,6 +940,7 @@ async def main():
 
 if __name__ == "__main__":
     asyncio.run(main())
+
 
 
 
