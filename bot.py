@@ -256,6 +256,34 @@ async def apply_balance_with_referral(target_uid: str, amount: float) -> tuple[b
         return True, f"✅ تم شحن {amount:.2f}$ للحساب {target_uid}. الرصيد الجديد: {new_bal:.2f}${bonus_msg}"
 
 
+async def safe_json_get(session: aiohttp.ClientSession, url: str, params: dict) -> dict | None:
+    try:
+        async with session.get(url, params=params) as resp:
+            raw_text = await resp.text()
+            if resp.status != 200:
+                logger.warning("HTTP %s from %s: %s", resp.status, url, raw_text[:120])
+                return None
+            data = json.loads(raw_text)
+            return data if isinstance(data, dict) else None
+    except Exception as exc:
+        logger.warning("GET error for %s: %s", url, exc)
+        return None
+
+
+async def safe_json_post(session: aiohttp.ClientSession, url: str, payload: dict) -> dict | None:
+    try:
+        async with session.post(url, json=payload) as resp:
+            raw_text = await resp.text()
+            if resp.status != 200:
+                logger.warning("RPC HTTP %s from %s: %s", resp.status, url, raw_text[:120])
+                return None
+            data = json.loads(raw_text)
+            return data if isinstance(data, dict) else None
+    except Exception as exc:
+        logger.warning("RPC POST error for %s: %s", url, exc)
+        return None
+
+
 async def verify_usdt_bep20_tx(tx_hash: str, expected_address: str) -> tuple[bool, float, str]:
     tx_hash = tx_hash.strip().lower()
     expected_address = expected_address.strip().lower()
@@ -264,9 +292,10 @@ async def verify_usdt_bep20_tx(tx_hash: str, expected_address: str) -> tuple[boo
 
     transfer_topic = "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef"
     receipt = None
-    api_key = BSCSCAN_API_KEY or ETHERSCAN_API_KEY
+    api_key = ETHERSCAN_API_KEY or BSCSCAN_API_KEY
 
     async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=15)) as session:
+        # 1) Etherscan API V2 (BSC chainid=56)
         if api_key:
             params = {
                 "chainid": "56",
@@ -275,21 +304,17 @@ async def verify_usdt_bep20_tx(tx_hash: str, expected_address: str) -> tuple[boo
                 "txhash": tx_hash,
                 "apikey": api_key,
             }
-            try:
-                async with session.get("https://api.etherscan.io/v2/api", params=params) as resp:
-                    ctype = resp.headers.get("Content-Type", "")
-                    if "application/json" in ctype:
-                        data = await resp.json()
-                        if isinstance(data.get("result"), dict):
-                            receipt = data["result"]
-            except Exception:
-                receipt = None
+            data = await safe_json_get(session, "https://api.etherscan.io/v2/api", params)
+            if data and isinstance(data.get("result"), dict):
+                receipt = data["result"]
 
+        # 2) Direct BSC RPC fallback (no V1 endpoints)
         if receipt is None:
             rpc_urls = [
                 "https://bsc-dataseed.binance.org/",
                 "https://bsc-dataseed1.defibit.io/",
                 "https://bsc-dataseed1.ninicoin.io/",
+                "https://bsc-rpc.publicnode.com",
             ]
             payload = {
                 "jsonrpc": "2.0",
@@ -298,17 +323,13 @@ async def verify_usdt_bep20_tx(tx_hash: str, expected_address: str) -> tuple[boo
                 "params": [tx_hash],
             }
             for rpc_url in rpc_urls:
-                try:
-                    async with session.post(rpc_url, json=payload) as resp:
-                        data = await resp.json()
-                        if isinstance(data.get("result"), dict):
-                            receipt = data["result"]
-                            break
-                except Exception:
-                    continue
+                data = await safe_json_post(session, rpc_url, payload)
+                if data and isinstance(data.get("result"), dict):
+                    receipt = data["result"]
+                    break
 
     if not isinstance(receipt, dict):
-        return False, 0.0, "لم يتم العثور على العملية أو أنها ما زالت قيد التأكيد."
+        return False, 0.0, "لم يتم العثور على العملية أو تعذر الوصول إلى عقد BSC حالياً."
 
     if receipt.get("status") != "0x1":
         return False, 0.0, "العملية فشلت أو لم تُؤكد على الشبكة."
@@ -853,7 +874,7 @@ async def run_polling_forever():
     backoff = 3
     while True:
         try:
-            logger.info("Starting Telegram polling...")
+            logger.info("Starting Telegram polling... VERIFY_MODE=V2_AND_RPC")
             await dp.start_polling(bot, allowed_updates=dp.resolve_used_update_types())
             backoff = 3
         except asyncio.CancelledError:
@@ -871,6 +892,7 @@ async def main():
 
 if __name__ == "__main__":
     asyncio.run(main())
+
 
 
 
