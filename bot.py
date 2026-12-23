@@ -773,7 +773,7 @@ async def shamcash_admin_reject(callback: types.CallbackQuery):
         return
 
     req["status"] = "rejected"
-    for admin_id, waiting_id in list(admin_waiting_amount
+    for admin_id, waiting_id in list(admin_waiting_amount)
 
 
 
