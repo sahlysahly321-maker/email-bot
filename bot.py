@@ -41,7 +41,7 @@ gc = gspread.authorize(creds)
 spreadsheet = gc.open_by_key(SPREADSHEET_ID)
 
 sheets_lock = asyncio.Lock()
-pending_verifications: set[int] = set()
+pending_verifications: dict[int, str] = {}
 
 bot = Bot(token=API_TOKEN)
 dp = Dispatcher()
@@ -63,7 +63,7 @@ DEFAULT_SETTINGS = {
     "usdt_network": "BEP20",
     "usdt_address": "0xd22ccb682b5a8f1dbf6152882673b0130620cb11",
     "usd_rate": "145",
-    "payment_methods": "بعد التحويل على شام كاش أو USDT (BEP20)، اضغط على زر تحقق من الدفع وأرسل رقم العملية أو صورة الإيصال.",
+    "payment_methods": "بعد التحويل، اضغط على تحقق من الدفع وأرسل رقم العملية أو صورة الإيصال.",
     "ref_percent": "5",
     "old_email_price": "0.60",
     "new_good_price": "0.45",
@@ -141,7 +141,9 @@ async def get_settings() -> dict[str, str]:
     data = dict(DEFAULT_SETTINGS)
     for r in rows:
         if len(r) >= 2 and r[0].strip() and r[1].strip():
-            data[r[0].strip()] = r[1].strip()
+            key = r[0].strip()
+            if key in DEFAULT_SETTINGS:
+                data[key] = r[1].strip()
     return data
 
 
@@ -386,40 +388,72 @@ async def process_buy(callback: types.CallbackQuery):
 
 
 @dp.message(F.text == "💳 شحن الرصيد وطرق الدفع")
-async def topup_info(message: types.Message):
+async def topup_menu(message: types.Message):
+    kb = InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text="💳 شام كاش", callback_data="pay_method:sham_cash")],
+            [InlineKeyboardButton(text="🪙 عملات رقمية USDT", callback_data="pay_method:usdt")],
+        ]
+    )
+    await message.answer("💳 اختر طريقة الدفع:", reply_markup=kb)
+
+
+@dp.callback_query(F.data == "pay_method:sham_cash")
+async def show_sham_cash(callback: types.CallbackQuery):
     settings = await get_settings()
     sham = escape(settings["sham_cash_address"])
-    usdt = escape(settings["usdt_address"])
-    net = escape(settings["usdt_network"])
     rate = parse_price(settings["usd_rate"]) or 145.0
-    methods = escape(settings["payment_methods"])
     support = escape(settings["support_username"])
 
     kb = InlineKeyboardMarkup(
         inline_keyboard=[
-            [InlineKeyboardButton(text="✅ تحقق من الدفع", callback_data="verify_payment")]
+            [InlineKeyboardButton(text="✅ تحقق من الدفع", callback_data="verify_payment:sham_cash")]
         ]
     )
-
-    await message.answer(
-        "💳 <b>شحن الرصيد وطرق الدفع</b>\n"
+    await callback.message.answer(
+        "💳 <b>شام كاش (ShamCash)</b>\n"
         "<i>اضغط على العنوان لنسخه</i>\n\n"
-        f"🏦 شام كاش (ShamCash):\n<code>{sham}</code>\n\n"
-        f"🪙 USDT ({net}):\n<code>{usdt}</code>\n\n"
+        f"<code>{sham}</code>\n\n"
         f"💱 سعر الصرف: <b>1$ = {rate:.0f} ليرة</b>\n"
-        f"{methods}\n\n"
-        f"رقم حسابك: <code>{message.from_user.id}</code>\n"
+        f"رقم حسابك: <code>{callback.from_user.id}</code>\n"
         f"الدعم الفني: <code>{support}</code>",
         reply_markup=kb,
         parse_mode="HTML",
     )
+    await callback.answer()
 
 
-@dp.callback_query(F.data == "verify_payment")
-async def ask_payment_proof(callback: types.CallbackQuery):
-    pending_verifications.add(callback.from_user.id)
+@dp.callback_query(F.data == "pay_method:usdt")
+async def show_usdt(callback: types.CallbackQuery):
+    settings = await get_settings()
+    usdt = escape(settings["usdt_address"])
+    net = escape(settings["usdt_network"])
+    support = escape(settings["support_username"])
+
+    kb = InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text="✅ تحقق من الدفع", callback_data="verify_payment:usdt")]
+        ]
+    )
     await callback.message.answer(
-        "🧾 أرسل الآن <b>رقم العملية</b> أو <b>صورة إشعار التحويل</b> مع ذكر المبلغ للتحقق من دفعتك.",
+        f"🪙 <b>عملات رقمية USDT ({net})</b>\n"
+        "<i>اضغط على العنوان لنسخه</i>\n\n"
+        f"<code>{usdt}</code>\n\n"
+        f"رقم حسابك: <code>{callback.from_user.id}</code>\n"
+        f"الدعم الفني: <code>{support}</code>",
+        reply_markup=kb,
+        parse_mode="HTML",
+    )
+    await callback.answer()
+
+
+@dp.callback_query(F.data.startswith("verify_payment:"))
+async def ask_payment_proof(callback: types.CallbackQuery):
+    method = callback.data.split(":", 1)[1]
+    pending_verifications[callback.from_user.id] = method
+    method_label = "شام كاش" if method == "sham_cash" else "USDT"
+    await callback.message.answer(
+        f"🧾 أرسل الآن <b>رقم العملية</b> أو <b>صورة إشعار التحويل</b> ({method_label}) مع ذكر المبلغ للتحقق من دفعتك.",
         parse_mode="HTML",
     )
     await callback.answer()
@@ -436,7 +470,11 @@ async def admin_approve_payment(callback: types.CallbackQuery):
     await callback.message.answer(msg)
     if ok:
         try:
-            await bot.send_message(int(target_uid), f"✅ تم تأكيد دفعتك وإضافة <b>{amount:.2f}$</b> إلى رصيدك!", parse_mode="HTML")
+            await bot.send_message(
+                int(target_uid),
+                f"✅ تم تأكيد دفعتك وإضافة <b>{amount:.2f}$</b> إلى رصيدك!",
+                parse_mode="HTML",
+            )
         except Exception:
             pass
     await callback.answer()
@@ -577,23 +615,19 @@ async def cmd_add_stock(message: types.Message):
     await message.answer(f"✅ تمت إضافة {item_name} ({price:.2f}$) إلى المخزون.")
 
 
-@dp.message(F.from_user.id.in_(pending_verifications) if pending_verifications else F.text == "__none__")
-async def receive_payment_proof_unused(message: types.Message):
-    pass
-
-
 @dp.message()
 async def handle_pending_proof_or_fallback(message: types.Message):
     uid = message.from_user.id
-    if uid not in pending_verifications:
+    method = pending_verifications.pop(uid, None)
+    if not method:
         return
-    pending_verifications.discard(uid)
 
     settings = await get_settings()
     rate = parse_price(settings["usd_rate"]) or 145.0
+    method_label = "شام كاش" if method == "sham_cash" else "USDT"
     text_body = message.caption or message.text or "(صورة بدون نص)"
     detected_amount = parse_price(text_body)
-    if detected_amount > rate * 2:
+    if method == "sham_cash" and detected_amount > rate * 2:
         detected_amount = round(detected_amount / rate, 2)
     if detected_amount <= 0:
         detected_amount = 1.0
@@ -609,6 +643,7 @@ async def handle_pending_proof_or_fallback(message: types.Message):
 
     info_text = (
         "🧾 <b>طلب تحقق من دفع جديد</b>\n"
+        f"💳 الطريقة: <b>{escape(method_label)}</b>\n"
         f"👤 المستخدم: <code>{uid}</code> (@{escape(message.from_user.username or 'none')})\n"
         f"💱 سعر الصرف: {rate:.0f} ليرة/$\n"
         f"📝 التفاصيل: {escape(text_body)}"
@@ -668,6 +703,8 @@ async def main():
 
 if __name__ == "__main__":
     asyncio.run(main())
+
+
 
 
 
