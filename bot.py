@@ -64,6 +64,7 @@ pending_verifications: dict[int, str] = {}
 pending_bulk_buy: dict[int, str] = {}
 pending_manual_requests: dict[str, dict] = {}
 admin_waiting_amount: dict[int, str] = {}
+banned_users: set[int] = set()
 
 bot = Bot(token=API_TOKEN)
 dp = Dispatcher()
@@ -177,16 +178,25 @@ def init_sheets():
     wheel_logs_ws = get_or_create_ws(
         "WheelLogs", ["user_id", "spin_type", "prize_key", "prize_label", "delivered_item", "created_at"]
     )
+    banned_ws = get_or_create_ws("BannedUsers", ["user_id", "reason", "banned_at"])
 
     existing_keys = {r[0].strip() for r in settings_ws.get_all_values()[1:] if r and r[0].strip()}
     for k, v in DEFAULT_SETTINGS.items():
         if k not in existing_keys:
             settings_ws.append_row([k, v])
 
-    return users_ws, stock_ws, orders_ws, settings_ws, used_ws, wheel_logs_ws
+    return users_ws, stock_ws, orders_ws, settings_ws, used_ws, wheel_logs_ws, banned_ws
 
 
-USERS_WS, STOCK_WS, ORDERS_WS, SETTINGS_WS, USED_WS, WHEEL_LOGS_WS = init_sheets()
+USERS_WS, STOCK_WS, ORDERS_WS, SETTINGS_WS, USED_WS, WHEEL_LOGS_WS, BANNED_WS = init_sheets()
+
+
+def load_banned_users():
+    rows = BANNED_WS.get_all_values()[1:]
+    banned_users.clear()
+    for r in rows:
+        if r and r[0].strip().isdigit():
+            banned_users.add(int(r[0].strip()))
 
 
 def parse_price(raw: str) -> float:
@@ -1031,6 +1041,47 @@ async def support_info(message: types.Message):
     )
 
 
+@dp.message(Command("ban"))
+async def cmd_ban(message: types.Message):
+    if message.from_user.id not in ADMIN_IDS:
+        return
+    parts = (message.text or "").split(maxsplit=2)
+    if len(parts) < 2 or not parts[1].strip().isdigit():
+        await message.answer("الاستخدام: /ban <user_id> [السبب]")
+        return
+
+    target_id = int(parts[1].strip())
+    if target_id in ADMIN_IDS:
+        await message.answer("❌ لا يمكن حظر أدمن.")
+        return
+
+    reason = parts[2].strip() if len(parts) > 2 else "مخالفة"
+    async with sheets_lock:
+        if target_id not in banned_users:
+            banned_users.add(target_id)
+            BANNED_WS.append_row([str(target_id), reason, now_damascus_str()])
+    await message.answer(f"🚫 تم حظر المستخدم <code>{target_id}</code>.", parse_mode="HTML")
+
+
+@dp.message(Command("unban"))
+async def cmd_unban(message: types.Message):
+    if message.from_user.id not in ADMIN_IDS:
+        return
+    parts = (message.text or "").split()
+    if len(parts) != 2 or not parts[1].strip().isdigit():
+        await message.answer("الاستخدام: /unban <user_id>")
+        return
+
+    target_id = int(parts[1].strip())
+    async with sheets_lock:
+        banned_users.discard(target_id)
+        rows = BANNED_WS.get_all_values()
+        for idx in range(len(rows) - 1, 0, -1):
+            if rows[idx] and rows[idx][0].strip() == str(target_id):
+                BANNED_WS.delete_rows(idx + 1)
+    await message.answer(f"✅ تم فك الحظر عن <code>{target_id}</code>.", parse_mode="HTML")
+
+
 @dp.message(Command("addbalance"))
 async def cmd_add_balance(message: types.Message):
     if message.from_user.id not in ADMIN_IDS:
@@ -1377,6 +1428,18 @@ async def handle_pending_proof_or_fallback(message: types.Message):
     )
 
 
+@dp.update.outer_middleware()
+async def block_banned_updates(handler, event, data):
+    user = data.get("event_from_user")
+    if user and user.id not in ADMIN_IDS and user.id in banned_users:
+        if isinstance(event, types.Update) and event.callback_query:
+            await event.callback_query.answer("🚫 حسابك محظور من استخدام البوت.", show_alert=True)
+        elif isinstance(event, types.Update) and event.message:
+            await event.message.answer("🚫 حسابك محظور من استخدام البوت.")
+        return
+    return await handler(event, data)
+
+
 async def health_check(request):
     return web.Response(text="OK")
 
@@ -1407,12 +1470,14 @@ async def run_polling_forever():
 
 
 async def main():
+    load_banned_users()
     await start_web_server()
     await run_polling_forever()
 
 
 if __name__ == "__main__":
     asyncio.run(main())
+
 
 
 
