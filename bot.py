@@ -542,14 +542,14 @@ async def show_wheel_menu(message: types.Message):
     progress = user_data["spin_progress_usd"]
 
     text = (
-        "🎡 <b>عجلة الحظ</b>\n\n"
-        "فرصة لربح نوع واحد من هذه الإيميلات أو الحسابات:\n"
+        "🎡 <b>عجلة الحظ</b>\n"
+        f"🏅 سوف تحصل على لفة مجانية على العجلة عبر كل عملية شحن بمبلغ {WHEEL_FREE_SPIN_STEP_USD:.0f}$.\n\n"
+        "🏆 فرصة لربح نوع واحد من هذه الإيميلات أو الحسابات:\n"
         "• 🌐 حساب دومين\n"
         "• 🆕 إيميل جديد جودة عادية\n"
         "• ✨ إيميل جديد جودة ممتازة\n"
         "• 📁 إيميل قديم\n"
         "• 😔 حظ أوفر\n\n"
-        f"سوف تحصل على لفة مجانية على العجلة عبر كل عملية شحن بمبلغ {WHEEL_FREE_SPIN_STEP_USD:.0f}$.\n"
         f"🎁 لفاتك المجانية: <b>{free_spins}</b>\n"
         f"📊 تقدم الشحن نحو لفة مجانية: <b>{progress:.2f}$ / {WHEEL_FREE_SPIN_STEP_USD:.0f}$</b>\n"
         f"💵 سعر اللفة المدفوعة: <b>{WHEEL_SPIN_COST_USD:.2f}$</b>\n"
@@ -1402,6 +1402,7 @@ async def main():
 
 if __name__ == "__main__":
     asyncio.run(main())
+
 
 
 
