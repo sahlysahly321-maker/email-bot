@@ -5,8 +5,9 @@ import os
 import random
 import re
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime
 from html import escape
+from zoneinfo import ZoneInfo
 import aiohttp
 from aiohttp import web
 import gspread
@@ -40,6 +41,7 @@ MIN_DEPOSIT_USD = 0.25
 MAX_BULK_QTY = 100
 WHEEL_SPIN_COST_USD = 0.35
 WHEEL_FREE_SPIN_STEP_USD = 5.0
+DAMASCUS_TZ = ZoneInfo("Asia/Damascus")
 NO_PREVIEW = LinkPreviewOptions(is_disabled=True)
 
 ADMIN_IDS = {
@@ -143,6 +145,12 @@ USER_HEADERS = [
     "spin_progress_usd",
 ]
 
+ORDER_HEADERS = ["user_id", "item_name", "price", "email", "created_at"]
+
+
+def now_damascus_str() -> str:
+    return datetime.now(DAMASCUS_TZ).strftime("%Y-%m-%d %H:%M:%S")
+
 
 def get_or_create_ws(title: str, headers: list[str]):
     try:
@@ -155,13 +163,15 @@ def get_or_create_ws(title: str, headers: list[str]):
         ws.append_row(headers)
     elif title == "Users" and values[0] != headers:
         ws.update("A1:H1", [headers])
+    elif title == "Orders" and values[0] != headers:
+        ws.update("A1:E1", [headers])
     return ws
 
 
 def init_sheets():
     users_ws = get_or_create_ws("Users", USER_HEADERS)
     stock_ws = get_or_create_ws("Stock", ["item_name", "price", "email", "status"])
-    orders_ws = get_or_create_ws("Orders", ["user_id", "item_name", "price", "email"])
+    orders_ws = get_or_create_ws("Orders", ORDER_HEADERS)
     settings_ws = get_or_create_ws("Settings", ["key", "value"])
     used_ws = get_or_create_ws("UsedPayments", ["ref_key", "method", "user_id", "amount"])
     wheel_logs_ws = get_or_create_ws(
@@ -609,6 +619,7 @@ async def handle_wheel_spin(callback: types.CallbackQuery):
         rolled_cat = pick_wheel_category()
         final_cat = rolled_cat
         delivered_item = ""
+        now_str = now_damascus_str()
 
         if rolled_cat != "none":
             async with sheets_lock:
@@ -640,12 +651,11 @@ async def handle_wheel_spin(callback: types.CallbackQuery):
 
                 if chosen_idx is not None:
                     STOCK_WS.update_cell(chosen_idx, 4, "sold")
-                    ORDERS_WS.append_row([uid_str, f"[WHEEL] {chosen_name}", "0.00", chosen_email])
+                    ORDERS_WS.append_row([uid_str, f"[WHEEL] {chosen_name}", "0.00", chosen_email, now_str])
                     delivered_item = chosen_email
                 else:
                     final_cat = "none"
 
-        now_str = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
         async with sheets_lock:
             WHEEL_LOGS_WS.append_row([
                 uid_str,
@@ -1218,10 +1228,11 @@ async def handle_pending_proof_or_fallback(message: types.Message):
             USERS_WS.update_cell(user_row_idx, 3, f"{new_balance:.2f}")
             USERS_WS.update_cell(user_row_idx, 5, str(orders_count + qty))
 
+            now_str = now_damascus_str()
             delivered_emails = []
             for row_idx, item_name, price, email_val in matched:
                 STOCK_WS.update_cell(row_idx, 4, "sold")
-                ORDERS_WS.append_row([uid_str, item_name, f"{price:.2f}", email_val])
+                ORDERS_WS.append_row([uid_str, item_name, f"{price:.2f}", email_val, now_str])
                 delivered_emails.append(email_val)
 
         emails_text = "\n".join(f"{i}. <code>{escape(e)}</code>" for i, e in enumerate(delivered_emails, start=1))
@@ -1402,6 +1413,7 @@ async def main():
 
 if __name__ == "__main__":
     asyncio.run(main())
+
 
 
 
