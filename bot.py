@@ -316,7 +316,6 @@ async def apply_balance_with_referral(target_uid: str, amount: float) -> tuple[b
         new_bal = round(target_bal + amount, 2)
         USERS_WS.update_cell(target_row_idx, 3, f"{new_bal:.2f}")
 
-        # احتساب لفة مجانية تراكمية لكل 5$ شحن معتمد
         total_progress = round(spin_progress + amount, 4)
         earned_spins = int(total_progress // WHEEL_FREE_SPIN_STEP_USD)
         rem_progress = round(total_progress - (earned_spins * WHEEL_FREE_SPIN_STEP_USD), 2)
@@ -544,12 +543,13 @@ async def show_wheel_menu(message: types.Message):
 
     text = (
         "🎡 <b>عجلة الحظ</b>\n\n"
-        "<b>النسب:</b>\n"
-        "• 🌐 حساب دومين: <b>25%</b>\n"
-        "• 🆕 إيميل جديد جودة عادية: <b>25%</b>\n"
-        "• ✨ إيميل جديد جودة ممتازة: <b>25%</b>\n"
-        "• 📁 إيميل قديم: <b>15%</b>\n"
-        "• 😔 حظ أوفر: <b>10%</b>\n\n"
+        "فرصة لربح نوع واحد من هذه الإيميلات أو الحسابات:\n"
+        "• 🌐 حساب دومين\n"
+        "• 🆕 إيميل جديد جودة عادية\n"
+        "• ✨ إيميل جديد جودة ممتازة\n"
+        "• 📁 إيميل قديم\n"
+        "• 😔 حظ أوفر\n\n"
+        f"سوف تحصل على لفة مجانية على العجلة عبر كل عملية شحن بمبلغ {WHEEL_FREE_SPIN_STEP_USD:.0f}$.\n"
         f"🎁 لفاتك المجانية: <b>{free_spins}</b>\n"
         f"📊 تقدم الشحن نحو لفة مجانية: <b>{progress:.2f}$ / {WHEEL_FREE_SPIN_STEP_USD:.0f}$</b>\n"
         f"💵 سعر اللفة المدفوعة: <b>{WHEEL_SPIN_COST_USD:.2f}$</b>\n"
@@ -1402,6 +1402,7 @@ async def main():
 
 if __name__ == "__main__":
     asyncio.run(main())
+
 
 
 
