@@ -39,6 +39,8 @@ SHAMCASH_FEED_CHAT_ID = os.environ.get("SHAMCASH_FEED_CHAT_ID", "").strip()
 BINANCE_API_KEY = os.environ.get("BINANCE_API_KEY", "").strip()
 BINANCE_API_SECRET = os.environ.get("BINANCE_API_SECRET", "").strip()
 BINANCE_PAY_ID = os.environ.get("BINANCE_PAY_ID", "").strip()
+BINANCE_PROXY_URL = os.environ.get("BINANCE_PROXY_URL", "").strip().rstrip("/")
+BINANCE_PROXY_TOKEN = os.environ.get("BINANCE_PROXY_TOKEN", "").strip()
 
 USDT_BEP20_CONTRACT = "0x55d398326f99059fF775485246999027B3197955".lower()
 USDT_DECIMALS = 18
@@ -482,7 +484,10 @@ async def verify_binance_pay_order(order_id: str) -> tuple[bool, float, str]:
     if not re.fullmatch(r"[A-Za-z0-9_-]{6,64}", order_id):
         return False, 0.0, "صيغة رقم العملية (Order ID) غير صحيحة."
 
-    if not BINANCE_API_KEY or not BINANCE_API_SECRET:
+    if not BINANCE_API_SECRET:
+        return False, 0.0, "مفتاح BINANCE_API_SECRET غير مضبوط على السيرفر."
+
+    if not BINANCE_PROXY_URL and not BINANCE_API_KEY:
         return False, 0.0, "مفاتيح Binance API غير مضبوطة على السيرفر."
 
     timestamp_ms = int(time.time() * 1000)
@@ -497,17 +502,33 @@ async def verify_binance_pay_order(order_id: str) -> tuple[bool, float, str]:
         hashlib.sha256,
     ).hexdigest()
 
-    url = f"https://api.binance.com/sapi/v1/pay/transactions?{query_string}&signature={signature}"
-    headers = {"X-MBX-APIKEY": BINANCE_API_KEY}
-
     try:
-        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=15)) as session:
-            async with session.get(url, headers=headers) as resp:
-                raw_text = await resp.text()
-                if resp.status != 200:
-                    logger.warning("Binance Pay HTTP %s: %s", resp.status, raw_text[:200])
-                    return False, 0.0, "تعذر التحقق من Binance Pay حالياً (تحقق من صلاحية القراءة والمفاتيح)."
-                payload = json.loads(raw_text)
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=20)) as session:
+            if BINANCE_PROXY_URL:
+                headers = {
+                    "Content-Type": "application/json",
+                    "X-Proxy-Token": BINANCE_PROXY_TOKEN,
+                }
+                body = {"query_string": query_string, "signature": signature}
+                async with session.post(BINANCE_PROXY_URL, headers=headers, json=body) as resp:
+                    status = resp.status
+                    raw_text = await resp.text()
+            else:
+                url = f"https://api.binance.com/sapi/v1/pay/transactions?{query_string}&signature={signature}"
+                headers = {"X-MBX-APIKEY": BINANCE_API_KEY}
+                async with session.get(url, headers=headers) as resp:
+                    status = resp.status
+                    raw_text = await resp.text()
+
+            if status != 200:
+                logger.warning("Binance Pay HTTP %s: %s", status, raw_text[:200])
+                if status == 401:
+                    return False, 0.0, "رفض صلاحية الوصول للوسيط (تحقق من BINANCE_PROXY_TOKEN)."
+                if status == 451:
+                    return False, 0.0, "تعذر الوصول إلى Binance بسبب قيود جغرافية (HTTP 451)."
+                return False, 0.0, f"تعذر التحقق من Binance Pay حالياً (HTTP {status})."
+
+            payload = json.loads(raw_text)
     except Exception as exc:
         logger.warning("Binance Pay request error: %s", exc)
         return False, 0.0, "حدث خطأ أثناء الاتصال بواجهة Binance."
@@ -535,9 +556,11 @@ async def verify_binance_pay_order(order_id: str) -> tuple[bool, float, str]:
         if currency and currency != "USDT":
             return False, 0.0, f"العملة المستلمة ({currency}) غير مدعومة، المطلوب USDT."
 
-        # في سجل معاملات Pay تكون المعاملات الواردة موجبة (أو يُتحقق من عدم كونها سحباً)
-        if float(amount_raw) < 0:
-            return False, 0.0, "هذه العملية ليست تحويلاً وارداً إلى الحساب."
+        try:
+            if float(amount_raw) < 0:
+                return False, 0.0, "هذه العملية ليست تحويلاً وارداً إلى الحساب."
+        except (TypeError, ValueError):
+            return False, 0.0, "صيغة المبلغ غير صالحة."
 
         return True, round(amount, 4), "تم التحقق تلقائياً عبر Binance Pay."
 
@@ -673,7 +696,7 @@ async def topup_menu(message: types.Message):
         [InlineKeyboardButton(text="💳 شام كاش — تحقق يدوي", callback_data="pay_method:sham_cash")],
         [InlineKeyboardButton(text="🪙 عملات رقمية USDT — تحقق تلقائي", callback_data="pay_method:usdt")],
     ]
-    if BINANCE_API_KEY and BINANCE_API_SECRET and BINANCE_PAY_ID:
+    if (BINANCE_API_KEY or BINANCE_PROXY_URL) and BINANCE_API_SECRET and BINANCE_PAY_ID:
         rows.append(
             [InlineKeyboardButton(text="🟡 Binance Pay ID — تحقق تلقائي", callback_data="pay_method:binance_pay")]
         )
@@ -1368,6 +1391,7 @@ async def main():
 
 if __name__ == "__main__":
     asyncio.run(main())
+
 
 
 
