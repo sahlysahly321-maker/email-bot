@@ -2,8 +2,10 @@ import asyncio
 import json
 import logging
 import os
+import random
 import re
 import uuid
+from datetime import datetime, timezone
 from html import escape
 import aiohttp
 from aiohttp import web
@@ -36,6 +38,8 @@ USDT_BEP20_CONTRACT = "0x55d398326f99059fF775485246999027B3197955".lower()
 USDT_DECIMALS = 18
 MIN_DEPOSIT_USD = 0.25
 MAX_BULK_QTY = 100
+WHEEL_SPIN_COST_USD = 0.35
+WHEEL_FREE_SPIN_STEP_USD = 5.0
 NO_PREVIEW = LinkPreviewOptions(is_disabled=True)
 
 ADMIN_IDS = {
@@ -53,6 +57,7 @@ gc = gspread.authorize(creds)
 spreadsheet = gc.open_by_key(SPREADSHEET_ID)
 
 sheets_lock = asyncio.Lock()
+wheel_lock = asyncio.Lock()
 pending_verifications: dict[int, str] = {}
 pending_bulk_buy: dict[int, str] = {}
 pending_manual_requests: dict[str, dict] = {}
@@ -64,6 +69,7 @@ dp = Dispatcher()
 main_menu = ReplyKeyboardMarkup(
     keyboard=[
         [KeyboardButton(text="📧 قائمة الإيميلات والمخزن")],
+        [KeyboardButton(text="🎡 عجلة الحظ")],
         [KeyboardButton(text="💳 شحن الرصيد وطرق الدفع")],
         [KeyboardButton(text="👤 حسابي")],
         [KeyboardButton(text="🎁 نظام الإحالة والمكافآت")],
@@ -110,37 +116,67 @@ CATEGORY_META = {
     },
 }
 
+WHEEL_WEIGHTS = [
+    ("domain", 25),
+    ("new_normal", 25),
+    ("new_good", 25),
+    ("old", 15),
+    ("none", 10),
+]
+
+WHEEL_LABELS = {
+    "domain": "🌐 حساب دومين",
+    "new_normal": "🆕 إيميل جديد جودة عادية",
+    "new_good": "✨ إيميل جديد جودة ممتازة",
+    "old": "📁 إيميل قديم",
+    "none": "😔 حظ أوفر",
+}
+
+USER_HEADERS = [
+    "user_id",
+    "username",
+    "balance",
+    "ref_by",
+    "orders_count",
+    "ref_balance",
+    "free_spins",
+    "spin_progress_usd",
+]
+
 
 def get_or_create_ws(title: str, headers: list[str]):
     try:
         ws = spreadsheet.worksheet(title)
     except gspread.WorksheetNotFound:
-        ws = spreadsheet.add_worksheet(title=title, rows=800, cols=10)
+        ws = spreadsheet.add_worksheet(title=title, rows=800, cols=max(10, len(headers)))
         ws.append_row(headers)
     values = ws.get_all_values()
     if not values:
         ws.append_row(headers)
+    elif title == "Users" and values[0] != headers:
+        ws.update("A1:H1", [headers])
     return ws
 
 
 def init_sheets():
-    users_ws = get_or_create_ws(
-        "Users", ["user_id", "username", "balance", "ref_by", "orders_count", "ref_balance"]
-    )
+    users_ws = get_or_create_ws("Users", USER_HEADERS)
     stock_ws = get_or_create_ws("Stock", ["item_name", "price", "email", "status"])
     orders_ws = get_or_create_ws("Orders", ["user_id", "item_name", "price", "email"])
     settings_ws = get_or_create_ws("Settings", ["key", "value"])
     used_ws = get_or_create_ws("UsedPayments", ["ref_key", "method", "user_id", "amount"])
+    wheel_logs_ws = get_or_create_ws(
+        "WheelLogs", ["user_id", "spin_type", "prize_key", "prize_label", "delivered_item", "created_at"]
+    )
 
     existing_keys = {r[0].strip() for r in settings_ws.get_all_values()[1:] if r and r[0].strip()}
     for k, v in DEFAULT_SETTINGS.items():
         if k not in existing_keys:
             settings_ws.append_row([k, v])
 
-    return users_ws, stock_ws, orders_ws, settings_ws, used_ws
+    return users_ws, stock_ws, orders_ws, settings_ws, used_ws, wheel_logs_ws
 
 
-USERS_WS, STOCK_WS, ORDERS_WS, SETTINGS_WS, USED_WS = init_sheets()
+USERS_WS, STOCK_WS, ORDERS_WS, SETTINGS_WS, USED_WS, WHEEL_LOGS_WS = init_sheets()
 
 
 def parse_price(raw: str) -> float:
@@ -149,6 +185,13 @@ def parse_price(raw: str) -> float:
         return float(cleaned) if cleaned else 0.0
     except ValueError:
         return 0.0
+
+
+def parse_int(raw: str) -> int:
+    try:
+        return int(float(str(raw or "").strip()))
+    except ValueError:
+        return 0
 
 
 def format_tg_user_label(user: types.User) -> str:
@@ -189,9 +232,11 @@ async def get_or_create_user(user: types.User, ref_by: str = "") -> dict:
         for idx, row in enumerate(rows[1:], start=2):
             if row and row[0].strip() == uid:
                 balance = parse_price(row[2]) if len(row) > 2 else 0.0
-                orders_count = int(row[4]) if len(row) > 4 and row[4].strip().isdigit() else 0
+                orders_count = parse_int(row[4]) if len(row) > 4 else 0
                 ref_val = row[3].strip() if len(row) > 3 else ""
                 ref_balance = parse_price(row[5]) if len(row) > 5 else 0.0
+                free_spins = parse_int(row[6]) if len(row) > 6 else 0
+                spin_progress = parse_price(row[7]) if len(row) > 7 else 0.0
                 if user.username and (len(row) < 2 or row[1].strip() != user.username):
                     USERS_WS.update_cell(idx, 2, user.username)
                 return {
@@ -201,6 +246,8 @@ async def get_or_create_user(user: types.User, ref_by: str = "") -> dict:
                     "ref_by": ref_val,
                     "orders_count": orders_count,
                     "ref_balance": ref_balance,
+                    "free_spins": free_spins,
+                    "spin_progress_usd": spin_progress,
                 }
 
         clean_ref = ref_by.strip() if ref_by.strip() != uid else ""
@@ -208,7 +255,7 @@ async def get_or_create_user(user: types.User, ref_by: str = "") -> dict:
         if clean_ref not in existing_ids:
             clean_ref = ""
 
-        USERS_WS.append_row([uid, user.username or "", "0.00", clean_ref, "0", "0.00"])
+        USERS_WS.append_row([uid, user.username or "", "0.00", clean_ref, "0", "0.00", "0", "0.00"])
         return {
             "row": len(rows) + 1,
             "user_id": uid,
@@ -216,6 +263,8 @@ async def get_or_create_user(user: types.User, ref_by: str = "") -> dict:
             "ref_by": clean_ref,
             "orders_count": 0,
             "ref_balance": 0.0,
+            "free_spins": 0,
+            "spin_progress_usd": 0.0,
         }
 
 
@@ -236,6 +285,7 @@ async def apply_balance_with_referral(target_uid: str, amount: float) -> tuple[b
     ref_notify_uid: int | None = None
     ref_bonus = 0.0
     ref_pct = 5.0
+    earned_spins = 0
 
     async with sheets_lock:
         settings_rows = SETTINGS_WS.get_all_values()[1:]
@@ -248,19 +298,32 @@ async def apply_balance_with_referral(target_uid: str, amount: float) -> tuple[b
         target_row_idx = None
         target_bal = 0.0
         ref_by = ""
+        free_spins = 0
+        spin_progress = 0.0
 
         for idx, r in enumerate(rows[1:], start=2):
             if r and r[0].strip() == target_uid:
                 target_row_idx = idx
                 target_bal = parse_price(r[2]) if len(r) > 2 else 0.0
                 ref_by = r[3].strip() if len(r) > 3 else ""
+                free_spins = parse_int(r[6]) if len(r) > 6 else 0
+                spin_progress = parse_price(r[7]) if len(r) > 7 else 0.0
                 break
 
         if target_row_idx is None:
             return False, "❌ المستخدم غير موجود في ورقة Users."
 
-        new_bal = target_bal + amount
+        new_bal = round(target_bal + amount, 2)
         USERS_WS.update_cell(target_row_idx, 3, f"{new_bal:.2f}")
+
+        # احتساب لفة مجانية تراكمية لكل 5$ شحن معتمد
+        total_progress = round(spin_progress + amount, 4)
+        earned_spins = int(total_progress // WHEEL_FREE_SPIN_STEP_USD)
+        rem_progress = round(total_progress - (earned_spins * WHEEL_FREE_SPIN_STEP_USD), 2)
+        new_free_spins = free_spins + earned_spins
+
+        USERS_WS.update_cell(target_row_idx, 7, str(new_free_spins))
+        USERS_WS.update_cell(target_row_idx, 8, f"{rem_progress:.2f}")
 
         bonus_msg = ""
         if ref_by and ref_pct > 0:
@@ -285,7 +348,20 @@ async def apply_balance_with_referral(target_uid: str, amount: float) -> tuple[b
         except Exception:
             pass
 
-    return True, f"✅ تم شحن {amount:.2f}$ للحساب {target_uid}. الرصيد الجديد: {new_bal:.2f}${bonus_msg}"
+    spin_msg = ""
+    if earned_spins > 0:
+        spin_msg = f"\n🎡 حصلت على <b>{earned_spins}</b> لفة مجانية في عجلة الحظ (كل {WHEEL_FREE_SPIN_STEP_USD:.0f}$ شحن)!"
+        if target_uid.isdigit():
+            try:
+                await bot.send_message(
+                    int(target_uid),
+                    f"🎡 مبروك! أُضيفت لك <b>{earned_spins}</b> لفة مجانية في عجلة الحظ بسبب شحن رصيدك.",
+                    parse_mode="HTML",
+                )
+            except Exception:
+                pass
+
+    return True, f"✅ تم شحن {amount:.2f}$ للحساب {target_uid}. الرصيد الجديد: {new_bal:.2f}${bonus_msg}{spin_msg}"
 
 
 async def settle_manual_payment(method: str, tx_id: str, uid: int, amount_usd: float):
@@ -424,6 +500,23 @@ async def verify_usdt_bep20_tx(tx_hash: str, expected_address: str) -> tuple[boo
     return True, round(total_usdt, 4), "تم التحقق تلقائياً من الشبكة."
 
 
+def pick_wheel_category() -> str:
+    keys = [k for k, _ in WHEEL_WEIGHTS]
+    weights = [w for _, w in WHEEL_WEIGHTS]
+    return random.choices(keys, weights=weights, k=1)[0]
+
+
+def build_wheel_keyboard(free_spins: int, balance: float) -> InlineKeyboardMarkup:
+    rows = []
+    if free_spins > 0:
+        rows.append([InlineKeyboardButton(text=f"🎁 لف مجاني ({free_spins} متاحة)", callback_data="wheel_spin:free")])
+    if balance >= WHEEL_SPIN_COST_USD:
+        rows.append([InlineKeyboardButton(text=f"💵 لف مدفوع ({WHEEL_SPIN_COST_USD:.2f}$)", callback_data="wheel_spin:paid")])
+    if not rows:
+        rows.append([InlineKeyboardButton(text="💳 شحن الرصيد", callback_data="open_topup")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
 @dp.message(CommandStart())
 async def cmd_start(message: types.Message):
     args = message.text.split(maxsplit=1)
@@ -434,10 +527,149 @@ async def cmd_start(message: types.Message):
     text = (
         f"{escape(settings['welcome_text'])}\n\n"
         f"💰 رصيدك الحالي: <b>{user_data['balance']:.2f}$</b>\n"
-        f"🎁 أرباح الإحالة: <b>{user_data['ref_balance']:.2f}$</b>\n\n"
+        f"🎁 أرباح الإحالة: <b>{user_data['ref_balance']:.2f}$</b>\n"
+        f"🎡 لفات عجلة الحظ المجانية: <b>{user_data['free_spins']}</b>\n\n"
         "اختر الخدمة من الأزرار أدناه:"
     )
     await message.answer(text, reply_markup=main_menu, parse_mode="HTML", link_preview_options=NO_PREVIEW)
+
+
+@dp.message(F.text == "🎡 عجلة الحظ")
+@dp.message(Command("wheel"))
+async def show_wheel_menu(message: types.Message):
+    user_data = await get_or_create_user(message.from_user)
+    free_spins = user_data["free_spins"]
+    balance = user_data["balance"]
+    progress = user_data["spin_progress_usd"]
+
+    text = (
+        "🎡 <b>عجلة الحظ</b>\n\n"
+        "<b>النسب:</b>\n"
+        "• 🌐 حساب دومين: <b>25%</b>\n"
+        "• 🆕 إيميل جديد جودة عادية: <b>25%</b>\n"
+        "• ✨ إيميل جديد جودة ممتازة: <b>25%</b>\n"
+        "• 📁 إيميل قديم: <b>15%</b>\n"
+        "• 😔 حظ أوفر: <b>10%</b>\n\n"
+        f"🎁 لفاتك المجانية: <b>{free_spins}</b>\n"
+        f"📊 تقدم الشحن نحو لفة مجانية: <b>{progress:.2f}$ / {WHEEL_FREE_SPIN_STEP_USD:.0f}$</b>\n"
+        f"💵 سعر اللفة المدفوعة: <b>{WHEEL_SPIN_COST_USD:.2f}$</b>\n"
+        f"💰 رصيدك الحالي: <b>{balance:.2f}$</b>"
+    )
+    await message.answer(text, reply_markup=build_wheel_keyboard(free_spins, balance), parse_mode="HTML")
+
+
+@dp.callback_query(F.data == "open_topup")
+async def cb_open_topup(callback: types.CallbackQuery):
+    await callback.answer()
+    await topup_menu(callback.message)
+
+
+@dp.callback_query(F.data.startswith("wheel_spin:"))
+async def handle_wheel_spin(callback: types.CallbackQuery):
+    mode = callback.data.split(":", 1)[1]
+    if mode not in ("free", "paid"):
+        await callback.answer("خيار غير صالح.", show_alert=True)
+        return
+
+    uid = callback.from_user.id
+    async with wheel_lock:
+        uid_str = str(uid)
+        async with sheets_lock:
+            rows = USERS_WS.get_all_values()
+            user_row_idx = None
+            balance = 0.0
+            free_spins = 0
+            for idx, r in enumerate(rows[1:], start=2):
+                if r and r[0].strip() == uid_str:
+                    user_row_idx = idx
+                    balance = parse_price(r[2]) if len(r) > 2 else 0.0
+                    free_spins = parse_int(r[6]) if len(r) > 6 else 0
+                    break
+
+            if user_row_idx is None:
+                await callback.answer("أرسل /start أولاً.", show_alert=True)
+                return
+
+            if mode == "free":
+                if free_spins <= 0:
+                    await callback.answer("لا تملك لفات مجانية حالياً.", show_alert=True)
+                    return
+                USERS_WS.update_cell(user_row_idx, 7, str(free_spins - 1))
+            else:
+                if balance < WHEEL_SPIN_COST_USD:
+                    await callback.answer(f"رصيدك غير كافٍ (المطلوب {WHEEL_SPIN_COST_USD:.2f}$).", show_alert=True)
+                    return
+                new_bal = round(balance - WHEEL_SPIN_COST_USD, 2)
+                USERS_WS.update_cell(user_row_idx, 3, f"{new_bal:.2f}")
+
+        await callback.answer("🎡 جاري لف العجلة...")
+        spin_msg = await callback.message.answer("🎡 <b>جاري لف العجلة...</b>", parse_mode="HTML")
+        await asyncio.sleep(1.2)
+
+        rolled_cat = pick_wheel_category()
+        final_cat = rolled_cat
+        delivered_item = ""
+
+        if rolled_cat != "none":
+            async with sheets_lock:
+                stock_rows = STOCK_WS.get_all_values()
+                chosen_idx = None
+                chosen_name = ""
+                chosen_email = ""
+
+                for idx, r in enumerate(stock_rows[1:], start=2):
+                    if len(r) >= 4 and r[3].strip().lower() == "available":
+                        if classify_category(r[0]) == rolled_cat and r[2].strip():
+                            chosen_idx = idx
+                            chosen_name = r[0].strip()
+                            chosen_email = r[2].strip()
+                            break
+
+                if chosen_idx is None:
+                    for fallback_cat in ("domain", "new_normal", "new_good", "old"):
+                        for idx, r in enumerate(stock_rows[1:], start=2):
+                            if len(r) >= 4 and r[3].strip().lower() == "available":
+                                if classify_category(r[0]) == fallback_cat and r[2].strip():
+                                    chosen_idx = idx
+                                    chosen_name = r[0].strip()
+                                    chosen_email = r[2].strip()
+                                    final_cat = fallback_cat
+                                    break
+                        if chosen_idx is not None:
+                            break
+
+                if chosen_idx is not None:
+                    STOCK_WS.update_cell(chosen_idx, 4, "sold")
+                    ORDERS_WS.append_row([uid_str, f"[WHEEL] {chosen_name}", "0.00", chosen_email])
+                    delivered_item = chosen_email
+                else:
+                    final_cat = "none"
+
+        now_str = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+        async with sheets_lock:
+            WHEEL_LOGS_WS.append_row([
+                uid_str,
+                mode,
+                rolled_cat,
+                WHEEL_LABELS[final_cat],
+                delivered_item,
+                now_str,
+            ])
+
+        if final_cat == "none":
+            result_text = "🎡 <b>نتيجة العجلة:</b> 😔 حظ أوفر في المرة القادمة!"
+        else:
+            fallback_note = (
+                f"\n<i>(تم التحويل تلقائياً إلى {escape(WHEEL_LABELS[final_cat])} لنفاد الفئة المختارة)</i>"
+                if final_cat != rolled_cat
+                else ""
+            )
+            result_text = (
+                f"🎉 <b>مبروك! ربحت: {escape(WHEEL_LABELS[final_cat])}</b>{fallback_note}\n\n"
+                f"✉️ الحساب:\n<code>{escape(delivered_item)}</code>"
+            )
+
+        await spin_msg.edit_text(result_text, parse_mode="HTML", link_preview_options=NO_PREVIEW)
 
 
 @dp.message(F.text == "📧 قائمة الإيميلات والمخزن")
@@ -622,13 +854,9 @@ async def ask_payment_proof(callback: types.CallbackQuery):
             f"الحد الأدنى للإيداع: <b>{MIN_DEPOSIT_USD:.2f}$</b>."
         )
     elif method == "binance_pay":
-        msg = (
-            "🟡 <b>تحقق يدوي (Binance Pay):</b> أرسل الآن <b>رقم العملية فقط</b> كنص (ممنوع إرسال صور أو مرفقات)."
-        )
+        msg = "🟡 <b>تحقق يدوي (Binance Pay):</b> أرسل الآن <b>رقم العملية فقط</b> كنص (ممنوع إرسال صور أو مرفقات)."
     else:
-        msg = (
-            "💳 <b>تحقق يدوي (شام كاش):</b> أرسل الآن <b>رقم العملية فقط</b> كنص (ممنوع إرسال صور أو مرفقات)."
-        )
+        msg = "💳 <b>تحقق يدوي (شام كاش):</b> أرسل الآن <b>رقم العملية فقط</b> كنص (ممنوع إرسال صور أو مرفقات)."
     await callback.message.answer(msg, parse_mode="HTML", link_preview_options=NO_PREVIEW)
     await callback.answer()
 
@@ -723,7 +951,8 @@ async def my_account(message: types.Message):
         "👤 <b>حسابي</b>\n\n"
         f"🆔 المعرف: <code>{message.from_user.id}</code> — {user_label}\n"
         f"💰 الرصيد: <b>{user_data['balance']:.2f}$</b>\n"
-        f"🎁 أرباح الإحالة: <b>{user_data['ref_balance']:.2f}$</b>",
+        f"🎁 أرباح الإحالة: <b>{user_data['ref_balance']:.2f}$</b>\n"
+        f"🎡 لفات عجلة الحظ المجانية: <b>{user_data['free_spins']}</b>",
         reply_markup=kb,
         parse_mode="HTML",
         link_preview_options=NO_PREVIEW,
@@ -768,7 +997,7 @@ async def claim_referral_balance(callback: types.CallbackQuery):
                     await callback.answer("لا يوجد رصيد إحالة متاح للسحب حالياً.", show_alert=True)
                     return
 
-                new_bal = bal + ref_bal
+                new_bal = round(bal + ref_bal, 2)
                 USERS_WS.update_cell(idx, 3, f"{new_bal:.2f}")
                 USERS_WS.update_cell(idx, 6, "0.00")
                 await callback.message.answer(
@@ -971,7 +1200,7 @@ async def handle_pending_proof_or_fallback(message: types.Message):
                 if r and r[0].strip() == uid_str:
                     user_row_idx = idx
                     user_balance = parse_price(r[2]) if len(r) > 2 else 0.0
-                    orders_count = int(r[4]) if len(r) > 4 and r[4].strip().isdigit() else 0
+                    orders_count = parse_int(r[4]) if len(r) > 4 else 0
                     break
 
             if user_row_idx is None:
@@ -1020,7 +1249,8 @@ async def handle_pending_proof_or_fallback(message: types.Message):
             await message.answer("❌ أرسل TxHash صحيح يبدأ بـ 0x وطوله 66 حرفاً.", link_preview_options=NO_PREVIEW)
             return
         tx_hash = match.group(0).lower()
-        if await is_payment_used(tx_hash):
+        ref_key = f"usdt:{tx_hash}"
+        if await is_payment_used(tx_hash) or await is_payment_used(ref_key):
             await message.answer("❌ تم استخدام رقم العملية هذا مسبقاً.", link_preview_options=NO_PREVIEW)
             return
 
@@ -1042,7 +1272,7 @@ async def handle_pending_proof_or_fallback(message: types.Message):
             return
 
         pending_verifications.pop(uid, None)
-        await mark_payment_used(tx_hash, "usdt", uid, amount)
+        await mark_payment_used(ref_key, "usdt", uid, amount)
         applied, msg = await apply_balance_with_referral(str(uid), amount)
         if applied:
             await message.answer(
@@ -1154,7 +1384,7 @@ async def run_polling_forever():
     backoff = 3
     while True:
         try:
-            logger.info("Starting Telegram polling... VERIFY_MODE=MANUAL_BINANCE_SHAM_AUTO_USDT")
+            logger.info("Starting Telegram polling... VERIFY_MODE=MANUAL_BINANCE_SHAM_AUTO_USDT_WHEEL")
             await dp.start_polling(bot, allowed_updates=dp.resolve_used_update_types())
             backoff = 3
         except asyncio.CancelledError:
@@ -1172,6 +1402,7 @@ async def main():
 
 if __name__ == "__main__":
     asyncio.run(main())
+
 
 
 
