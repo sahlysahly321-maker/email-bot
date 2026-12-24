@@ -1,14 +1,10 @@
 import asyncio
-import hashlib
-import hmac
 import json
 import logging
 import os
 import re
-import time
 import uuid
 from html import escape
-from urllib.parse import urlencode
 import aiohttp
 from aiohttp import web
 import gspread
@@ -34,13 +30,7 @@ SPREADSHEET_ID = os.environ["SPREADSHEET_ID"]
 CREDS_JSON = os.environ["GOOGLE_CREDENTIALS_JSON"]
 BSCSCAN_API_KEY = os.environ.get("BSCSCAN_API_KEY", "").strip()
 ETHERSCAN_API_KEY = os.environ.get("ETHERSCAN_API_KEY", "").strip()
-SHAMCASH_FEED_CHAT_ID = os.environ.get("SHAMCASH_FEED_CHAT_ID", "").strip()
-
-BINANCE_API_KEY = os.environ.get("BINANCE_API_KEY", "").strip()
-BINANCE_API_SECRET = os.environ.get("BINANCE_API_SECRET", "").strip()
 BINANCE_PAY_ID = os.environ.get("BINANCE_PAY_ID", "").strip()
-BINANCE_PROXY_URL = os.environ.get("BINANCE_PROXY_URL", "").strip().rstrip("/")
-BINANCE_PROXY_TOKEN = os.environ.get("BINANCE_PROXY_TOKEN", "").strip()
 
 USDT_BEP20_CONTRACT = "0x55d398326f99059fF775485246999027B3197955".lower()
 USDT_DECIMALS = 18
@@ -65,11 +55,8 @@ spreadsheet = gc.open_by_key(SPREADSHEET_ID)
 sheets_lock = asyncio.Lock()
 pending_verifications: dict[int, str] = {}
 pending_bulk_buy: dict[int, str] = {}
-pending_sham_requests: dict[str, dict] = {}
+pending_manual_requests: dict[str, dict] = {}
 admin_waiting_amount: dict[int, str] = {}
-
-pending_sham_txs: dict[str, dict] = {}
-unmatched_sham_feed: dict[str, float] = {}
 
 bot = Bot(token=API_TOKEN)
 dp = Dispatcher()
@@ -91,7 +78,7 @@ DEFAULT_SETTINGS = {
     "usdt_network": "BEP20",
     "usdt_address": "0xd22ccb682b5a8f1dbf6152882673b0130620cb11",
     "usd_rate": "145",
-    "payment_methods": "بعد التحويل، اضغط على تحقق من الدفع وأرسل رقم العملية.",
+    "payment_methods": "بعد التحويل، اضغط على تحقق من الدفع وأرسل رقم العملية فقط.",
     "ref_percent": "5",
     "old_email_price": "0.60",
     "new_good_price": "0.45",
@@ -301,65 +288,23 @@ async def apply_balance_with_referral(target_uid: str, amount: float) -> tuple[b
     return True, f"✅ تم شحن {amount:.2f}$ للحساب {target_uid}. الرصيد الجديد: {new_bal:.2f}${bonus_msg}"
 
 
-def extract_sham_tx_and_amount(text: str, rate: float) -> tuple[str, float]:
-    raw = (text or "").strip()
-    tx_match = re.search(
-        r"(?:tx|ref|id|عملية|رقم)?[:\s#-]*([A-Za-z0-9_-]{6,40})",
-        raw,
-        re.I,
-    )
-    tx_id = tx_match.group(1).lower() if tx_match else ""
-
-    text_for_amount = re.sub(rf"\b{re.escape(tx_id)}\b", " ", raw, flags=re.I) if tx_id else raw
-
-    usd_match = re.search(
-        r"(?:\$\s*(\d+(?:[.,]\d+)?)|(\d+(?:[.,]\d+)?)\s*(?:\$|usd\b))",
-        text_for_amount,
-        re.I,
-    )
-    if usd_match:
-        usd_val = parse_price(usd_match.group(1) or usd_match.group(2))
-        return tx_id, round(usd_val, 2)
-
-    syp_match = re.search(
-        r"(\d+(?:[.,]\d+)?)\s*(?:syp\b|ليرة|ل\.س)",
-        text_for_amount,
-        re.I,
-    )
-    if syp_match:
-        syp_val = parse_price(syp_match.group(1))
-        return tx_id, round(syp_val / rate, 2) if rate > 0 else 0.0
-
-    amount_usd = 0.0
-    for token in re.findall(r"\d+(?:[.,]\d+)?", text_for_amount):
-        digits_only = re.sub(r"[^0-9]", "", token)
-        if len(digits_only) > 9:
-            continue
-        val = parse_price(token)
-        if val <= 0:
-            continue
-        if val > rate * 2:
-            amount_usd = round(val / rate, 2)
-            break
-        if amount_usd == 0.0:
-            amount_usd = round(val, 2)
-
-    return tx_id, amount_usd
-
-
-async def settle_sham_payment(tx_id: str, uid: int, amount_usd: float, source: str):
+async def settle_manual_payment(method: str, tx_id: str, uid: int, amount_usd: float):
     if amount_usd < MIN_DEPOSIT_USD:
         return False, f"المبلغ ({amount_usd:.2f}$) أقل من الحد الأدنى {MIN_DEPOSIT_USD:.2f}$."
-    if await is_payment_used(tx_id):
+
+    ref_key = f"{method}:{tx_id.strip().lower()}"
+    if await is_payment_used(ref_key):
         return False, "تم استخدام رقم العملية هذا مسبقاً."
 
-    await mark_payment_used(tx_id, f"sham_cash_{source}", uid, amount_usd)
+    await mark_payment_used(ref_key, method, uid, amount_usd)
     ok, msg = await apply_balance_with_referral(str(uid), amount_usd)
+    method_label = "Binance Pay ID" if method == "binance_pay" else "شام كاش (ShamCash)"
+
     if ok:
         try:
             await bot.send_message(
                 uid,
-                f"✅ <b>تم اعتماد شحن شام كاش!</b>\n"
+                f"✅ <b>تم اعتماد شحن {method_label}!</b>\n"
                 f"💵 المبلغ المضاف: <b>{amount_usd:.2f}$</b>\n"
                 f"🔖 رقم العملية: <code>{escape(tx_id)}</code>",
                 parse_mode="HTML",
@@ -371,7 +316,7 @@ async def settle_sham_payment(tx_id: str, uid: int, amount_usd: float, source: s
             try:
                 await bot.send_message(
                     admin_id,
-                    f"✅ شحن شام كاش ({source}): <code>{uid}</code> | {amount_usd:.2f}$ | <code>{escape(tx_id)}</code>",
+                    f"✅ شحن يدوي ({method_label}): <code>{uid}</code> | {amount_usd:.2f}$ | <code>{escape(tx_id)}</code>",
                     parse_mode="HTML",
                     link_preview_options=NO_PREVIEW,
                 )
@@ -479,122 +424,6 @@ async def verify_usdt_bep20_tx(tx_hash: str, expected_address: str) -> tuple[boo
     return True, round(total_usdt, 4), "تم التحقق تلقائياً من الشبكة."
 
 
-async def verify_binance_pay_order(order_id: str) -> tuple[bool, float, str]:
-    order_id = order_id.strip()
-    if not re.fullmatch(r"[A-Za-z0-9_-]{6,64}", order_id):
-        return False, 0.0, "صيغة رقم العملية (Order ID) غير صحيحة."
-
-    if not BINANCE_API_SECRET:
-        return False, 0.0, "مفتاح BINANCE_API_SECRET غير مضبوط على السيرفر."
-
-    if not BINANCE_PROXY_URL and not BINANCE_API_KEY:
-        return False, 0.0, "مفاتيح Binance API غير مضبوطة على السيرفر."
-
-    timestamp_ms = int(time.time() * 1000)
-    query_params = {
-        "timestamp": timestamp_ms,
-        "recvWindow": 10000,
-    }
-    query_string = urlencode(query_params)
-    signature = hmac.new(
-        BINANCE_API_SECRET.encode("utf-8"),
-        query_string.encode("utf-8"),
-        hashlib.sha256,
-    ).hexdigest()
-
-    try:
-        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=20)) as session:
-            if BINANCE_PROXY_URL:
-                headers = {
-                    "Content-Type": "application/json",
-                    "X-Proxy-Token": BINANCE_PROXY_TOKEN,
-                }
-                body = {"query_string": query_string, "signature": signature}
-                async with session.post(BINANCE_PROXY_URL, headers=headers, json=body) as resp:
-                    status = resp.status
-                    raw_text = await resp.text()
-            else:
-                url = f"https://api.binance.com/sapi/v1/pay/transactions?{query_string}&signature={signature}"
-                headers = {"X-MBX-APIKEY": BINANCE_API_KEY}
-                async with session.get(url, headers=headers) as resp:
-                    status = resp.status
-                    raw_text = await resp.text()
-
-            if status != 200:
-                logger.warning("Binance Pay HTTP %s: %s", status, raw_text[:200])
-                if status == 401:
-                    return False, 0.0, "رفض صلاحية الوصول للوسيط (تحقق من BINANCE_PROXY_TOKEN)."
-                if status == 451:
-                    return False, 0.0, "تعذر الوصول إلى Binance بسبب قيود جغرافية (HTTP 451)."
-                return False, 0.0, f"تعذر التحقق من Binance Pay حالياً (HTTP {status})."
-
-            payload = json.loads(raw_text)
-    except Exception as exc:
-        logger.warning("Binance Pay request error: %s", exc)
-        return False, 0.0, "حدث خطأ أثناء الاتصال بواجهة Binance."
-
-    records = payload.get("data") if isinstance(payload, dict) else None
-    if not isinstance(records, list):
-        return False, 0.0, "لم يتم العثور على معاملات مطابقة."
-
-    target_lower = order_id.lower()
-    for tx in records:
-        tx_order_id = str(tx.get("orderId") or "").strip().lower()
-        if tx_order_id != target_lower:
-            continue
-
-        order_type = str(tx.get("orderType") or "").upper()
-        if order_type and "C2C" not in order_type and "PAY" not in order_type:
-            continue
-
-        amount_raw = tx.get("amount")
-        amount = parse_price(str(amount_raw))
-        if amount <= 0:
-            return False, 0.0, "قيمة العملية غير صالحة."
-
-        currency = str(tx.get("currency") or "").upper()
-        if currency and currency != "USDT":
-            return False, 0.0, f"العملة المستلمة ({currency}) غير مدعومة، المطلوب USDT."
-
-        try:
-            if float(amount_raw) < 0:
-                return False, 0.0, "هذه العملية ليست تحويلاً وارداً إلى الحساب."
-        except (TypeError, ValueError):
-            return False, 0.0, "صيغة المبلغ غير صالحة."
-
-        return True, round(amount, 4), "تم التحقق تلقائياً عبر Binance Pay."
-
-    return False, 0.0, "لم يتم العثور على رقم العملية في سجل Binance Pay الحديث."
-
-
-@dp.channel_post()
-async def handle_shamcash_feed_channel(message: types.Message):
-    if not SHAMCASH_FEED_CHAT_ID or str(message.chat.id) != SHAMCASH_FEED_CHAT_ID:
-        return
-    body = (message.text or message.caption or "").strip()
-    if not body:
-        return
-
-    settings = await get_settings()
-    rate = parse_price(settings["usd_rate"]) or 145.0
-    tx_id, amount_usd = extract_sham_tx_and_amount(body, rate)
-    if not tx_id or amount_usd < MIN_DEPOSIT_USD:
-        return
-
-    uid_match = re.search(r"(?:user|uid|حساب)[:\s#-]*(\d{5,15})", body, re.I)
-    if uid_match:
-        uid = int(uid_match.group(1))
-        await settle_sham_payment(tx_id, uid, amount_usd, "feed_uid")
-        return
-
-    pending = pending_sham_txs.pop(tx_id, None)
-    if pending:
-        await settle_sham_payment(tx_id, pending["user_id"], amount_usd, "feed_match")
-        return
-
-    unmatched_sham_feed[tx_id] = amount_usd
-
-
 @dp.message(CommandStart())
 async def cmd_start(message: types.Message):
     args = message.text.split(maxsplit=1)
@@ -693,13 +522,10 @@ async def ask_buy_quantity(callback: types.CallbackQuery):
 @dp.message(F.text == "💳 شحن الرصيد وطرق الدفع")
 async def topup_menu(message: types.Message):
     rows = [
-        [InlineKeyboardButton(text="💳 شام كاش — تحقق يدوي", callback_data="pay_method:sham_cash")],
+        [InlineKeyboardButton(text="💳 شام كاش — تحقق يدوي (رقم عملية فقط)", callback_data="pay_method:sham_cash")],
         [InlineKeyboardButton(text="🪙 عملات رقمية USDT — تحقق تلقائي", callback_data="pay_method:usdt")],
+        [InlineKeyboardButton(text="🟡 Binance Pay ID — تحقق يدوي (رقم عملية فقط)", callback_data="pay_method:binance_pay")],
     ]
-    if (BINANCE_API_KEY or BINANCE_PROXY_URL) and BINANCE_API_SECRET and BINANCE_PAY_ID:
-        rows.append(
-            [InlineKeyboardButton(text="🟡 Binance Pay ID — تحقق تلقائي", callback_data="pay_method:binance_pay")]
-        )
     kb = InlineKeyboardMarkup(inline_keyboard=rows)
     await message.answer(
         f"💳 اختر طريقة الدفع (الحد الأدنى للإيداع <b>{MIN_DEPOSIT_USD:.2f}$</b>):",
@@ -717,7 +543,7 @@ async def show_sham_cash(callback: types.CallbackQuery):
 
     kb = InlineKeyboardMarkup(
         inline_keyboard=[
-            [InlineKeyboardButton(text="✅ تحقق من الدفع (تحقق يدوي)", callback_data="verify_payment:sham_cash")]
+            [InlineKeyboardButton(text="✅ تحقق من الدفع (رقم العملية فقط)", callback_data="verify_payment:sham_cash")]
         ]
     )
     await callback.message.answer(
@@ -764,16 +590,16 @@ async def show_usdt(callback: types.CallbackQuery):
 @dp.callback_query(F.data == "pay_method:binance_pay")
 async def show_binance_pay(callback: types.CallbackQuery):
     settings = await get_settings()
-    pay_id = escape(BINANCE_PAY_ID)
+    pay_id = escape(BINANCE_PAY_ID or "غير مضبوط")
     support = escape(settings["support_username"])
 
     kb = InlineKeyboardMarkup(
         inline_keyboard=[
-            [InlineKeyboardButton(text="✅ تحقق من الدفع (تحقق تلقائي)", callback_data="verify_payment:binance_pay")]
+            [InlineKeyboardButton(text="✅ تحقق من الدفع (رقم العملية فقط)", callback_data="verify_payment:binance_pay")]
         ]
     )
     await callback.message.answer(
-        "🟡 <b>Binance Pay ID — تحقق تلقائي</b>\n"
+        "🟡 <b>Binance Pay ID — تحقق يدوي</b>\n"
         "<i>اضغط على الـ ID لنسخه</i>\n\n"
         f"Pay ID:\n<code>{pay_id}</code>\n\n"
         f"💵 الحد الأدنى للإيداع: <b>{MIN_DEPOSIT_USD:.2f}$</b> (USDT)\n"
@@ -797,25 +623,24 @@ async def ask_payment_proof(callback: types.CallbackQuery):
         )
     elif method == "binance_pay":
         msg = (
-            "🟡 <b>تحقق تلقائي:</b> أرسل الآن <b>Order ID (رقم العملية في Binance Pay)</b> للتحقق التلقائي وإضافة الرصيد فوراً.\n"
-            f"الحد الأدنى للإيداع: <b>{MIN_DEPOSIT_USD:.2f}$</b>."
+            "🟡 <b>تحقق يدوي (Binance Pay):</b> أرسل الآن <b>رقم العملية فقط</b> كنص (ممنوع إرسال صور أو مرفقات)."
         )
     else:
         msg = (
-            "💳 <b>تحقق يدوي:</b> أرسل الآن <b>رقم العملية</b> أو صورة الإشعار، وسيصلك إشعار للموافقة وتحديد المبلغ."
+            "💳 <b>تحقق يدوي (شام كاش):</b> أرسل الآن <b>رقم العملية فقط</b> كنص (ممنوع إرسال صور أو مرفقات)."
         )
     await callback.message.answer(msg, parse_mode="HTML", link_preview_options=NO_PREVIEW)
     await callback.answer()
 
 
 @dp.callback_query(F.data.startswith("sc_set:"))
-async def shamcash_admin_set_amount(callback: types.CallbackQuery):
+async def manual_admin_set_amount(callback: types.CallbackQuery):
     if callback.from_user.id not in ADMIN_IDS:
         await callback.answer("غير مصرح لك.", show_alert=True)
         return
 
     req_id = callback.data.split(":", 1)[1]
-    req = pending_sham_requests.get(req_id)
+    req = pending_manual_requests.get(req_id)
     if not req or req["status"] != "pending":
         await callback.answer("تمت معالجة هذا الطلب مسبقاً.", show_alert=True)
         return
@@ -824,6 +649,7 @@ async def shamcash_admin_set_amount(callback: types.CallbackQuery):
     await callback.answer()
     await callback.message.answer(
         f"✍️ أرسل الآن المبلغ المراد إضافته للمستخدم <code>{req['user_id']}</code>\n"
+        f"• رقم العملية: <code>{escape(req['tx_id'])}</code>\n"
         f"• مثال بالدولار: <code>5</code> أو <code>5.50</code>\n"
         f"• مثال بالليرة (يُحوّل تلقائياً): <code>72500syp</code>\n"
         f"• لإلغاء الإدخال أرسل <code>/cancel</code>",
@@ -833,13 +659,13 @@ async def shamcash_admin_set_amount(callback: types.CallbackQuery):
 
 
 @dp.callback_query(F.data.startswith("sc_reject:"))
-async def shamcash_admin_reject(callback: types.CallbackQuery):
+async def manual_admin_reject(callback: types.CallbackQuery):
     if callback.from_user.id not in ADMIN_IDS:
         await callback.answer("غير مصرح لك.", show_alert=True)
         return
 
     req_id = callback.data.split(":", 1)[1]
-    req = pending_sham_requests.get(req_id)
+    req = pending_manual_requests.get(req_id)
     if not req or req["status"] != "pending":
         await callback.answer("تمت معالجة هذا الطلب مسبقاً.", show_alert=True)
         return
@@ -855,10 +681,11 @@ async def shamcash_admin_reject(callback: types.CallbackQuery):
         pass
 
     await callback.answer("تم رفض الطلب.")
+    method_label = "Binance Pay ID" if req["method"] == "binance_pay" else "شام كاش"
     try:
         await bot.send_message(
             req["user_id"],
-            f"❌ تم رفض طلب شحن شام كاش (رقم العملية: <code>{escape(req['tx_id'])}</code>).",
+            f"❌ تم رفض طلب شحن {method_label} (رقم العملية: <code>{escape(req['tx_id'])}</code>).",
             parse_mode="HTML",
             link_preview_options=NO_PREVIEW,
         )
@@ -1066,7 +893,7 @@ async def handle_pending_proof_or_fallback(message: types.Message):
 
     if uid in ADMIN_IDS and uid in admin_waiting_amount:
         req_id = admin_waiting_amount.pop(uid)
-        req = pending_sham_requests.get(req_id)
+        req = pending_manual_requests.get(req_id)
         if not req or req["status"] != "pending":
             await message.answer("هذا الطلب أُغلق أو تمت معالجته مسبقاً.")
             return
@@ -1084,7 +911,7 @@ async def handle_pending_proof_or_fallback(message: types.Message):
             return
 
         req["status"] = "approved"
-        ok, msg = await settle_sham_payment(req["tx_id"], req["user_id"], amount, "manual_admin")
+        ok, msg = await settle_manual_payment(req["method"], req["tx_id"], req["user_id"], amount)
         if not ok:
             await message.answer(f"❌ {msg}")
         return
@@ -1238,74 +1065,37 @@ async def handle_pending_proof_or_fallback(message: types.Message):
             await message.answer(msg, link_preview_options=NO_PREVIEW)
         return
 
-    if method == "binance_pay":
-        match = re.search(r"[A-Za-z0-9_-]{6,64}", text_body)
-        if not match:
-            await message.answer("❌ أرسل رقم العملية (Order ID) الصحيح من Binance Pay.", link_preview_options=NO_PREVIEW)
-            return
-        order_id = match.group(0).strip()
-        ref_key = f"binance_pay:{order_id.lower()}"
-        if await is_payment_used(ref_key):
-            await message.answer("❌ تم استخدام رقم العملية هذا مسبقاً.", link_preview_options=NO_PREVIEW)
-            return
-
-        ok, amount, reason = await verify_binance_pay_order(order_id)
-        if not ok:
-            await message.answer(
-                f"❌ فشل التحقق التلقائي: {escape(reason)}",
-                parse_mode="HTML",
-                link_preview_options=NO_PREVIEW,
-            )
-            return
-
-        if amount < MIN_DEPOSIT_USD:
-            await message.answer(
-                f"❌ المبلغ المحوّل (<b>{amount:.2f}$</b>) أقل من الحد الأدنى للإيداع (<b>{MIN_DEPOSIT_USD:.2f}$</b>).",
-                parse_mode="HTML",
-                link_preview_options=NO_PREVIEW,
-            )
-            return
-
-        pending_verifications.pop(uid, None)
-        await mark_payment_used(ref_key, "binance_pay", uid, amount)
-        applied, msg = await apply_balance_with_referral(str(uid), amount)
-        if applied:
-            await message.answer(
-                f"✅ <b>تم التحقق التلقائي من Binance Pay!</b>\n"
-                f"💵 المبلغ المضاف: <b>{amount:.2f}$</b>",
-                parse_mode="HTML",
-                link_preview_options=NO_PREVIEW,
-            )
-            for admin_id in ADMIN_IDS:
-                try:
-                    await bot.send_message(
-                        admin_id,
-                        f"🟡 شحن تلقائي Binance Pay: <code>{uid}</code> | {amount:.2f}$ | <code>{escape(order_id)}</code>",
-                        parse_mode="HTML",
-                        link_preview_options=NO_PREVIEW,
-                    )
-                except Exception:
-                    pass
-        else:
-            await message.answer(msg, link_preview_options=NO_PREVIEW)
+    # تحقق يدوي لـ binance_pay و sham_cash: رقم العملية فقط بدون صور
+    if message.photo or message.document or message.video or message.audio or message.voice or message.sticker:
+        await message.answer(
+            "❌ لا يُقبل إرسال الصور أو الملفات. أرسل <b>رقم العملية فقط</b> كنص.",
+            parse_mode="HTML",
+            link_preview_options=NO_PREVIEW,
+        )
         return
 
-    pending_verifications.pop(uid, None)
-    tx_match = re.search(r"[A-Za-z0-9_-]{6,40}", text_body)
-    tx_id = tx_match.group(0).lower() if tx_match else f"photo_{uuid.uuid4().hex[:8]}"
-    photo_id = message.photo[-1].file_id if message.photo else None
-
-    if not text_body and not photo_id:
-        await message.answer("❌ أرسل رقم العملية أو صورة الإشعار.", link_preview_options=NO_PREVIEW)
+    tx_match = re.fullmatch(r"[A-Za-z0-9_-]{6,64}", text_body.strip())
+    if not tx_match:
+        await message.answer(
+            "❌ صيغة رقم العملية غير صحيحة. أرسل <b>رقم العملية فقط</b> (أحرف/أرقام).",
+            parse_mode="HTML",
+            link_preview_options=NO_PREVIEW,
+        )
         return
 
-    if await is_payment_used(tx_id):
+    tx_id = tx_match.group(0).strip()
+    ref_key = f"{method}:{tx_id.lower()}"
+    if await is_payment_used(ref_key):
         await message.answer("❌ تم استخدام رقم العملية هذا مسبقاً.", link_preview_options=NO_PREVIEW)
         return
 
+    pending_verifications.pop(uid, None)
     req_id = uuid.uuid4().hex[:10]
     user_label = format_tg_user_label(message.from_user)
-    pending_sham_requests[req_id] = {
+    method_label = "Binance Pay ID" if method == "binance_pay" else "شام كاش (ShamCash)"
+
+    pending_manual_requests[req_id] = {
+        "method": method,
         "user_id": uid,
         "user_label": user_label,
         "tx_id": tx_id,
@@ -1321,35 +1111,26 @@ async def handle_pending_proof_or_fallback(message: types.Message):
         ]
     )
     admin_text = (
-        "🔔 <b>طلب شحن شام كاش (تحقق يدوي)</b>\n"
+        f"🔔 <b>طلب شحن {escape(method_label)} (تحقق يدوي)</b>\n"
         f"👤 المستخدم: <code>{uid}</code> — {user_label}\n"
-        f"🔖 رقم العملية / البيان: <code>{escape(text_body or tx_id)}</code>\n"
+        f"🔖 رقم العملية: <code>{escape(tx_id)}</code>\n"
         "اضغط <b>تحديد المبلغ وإرسال</b> ثم اكتب المبلغ ليُضاف ويُبلَّغ المستخدم."
     )
 
     for admin_id in ADMIN_IDS:
         try:
-            if photo_id:
-                await bot.send_photo(
-                    admin_id,
-                    photo=photo_id,
-                    caption=admin_text,
-                    reply_markup=admin_kb,
-                    parse_mode="HTML",
-                )
-            else:
-                await bot.send_message(
-                    admin_id,
-                    admin_text,
-                    reply_markup=admin_kb,
-                    parse_mode="HTML",
-                    link_preview_options=NO_PREVIEW,
-                )
+            await bot.send_message(
+                admin_id,
+                admin_text,
+                reply_markup=admin_kb,
+                parse_mode="HTML",
+                link_preview_options=NO_PREVIEW,
+            )
         except Exception:
             pass
 
     await message.answer(
-        "✅ تم إرسال طلبك للمراجعة اليدوية. سيتم إشعارك فور تحديد المبلغ واعتماد الرصيد.",
+        "✅ تم إرسال رقم العملية للمراجعة اليدوية. سيتم إشعارك فور تحديد المبلغ واعتماد الرصيد.",
         parse_mode="HTML",
         link_preview_options=NO_PREVIEW,
     )
@@ -1373,7 +1154,7 @@ async def run_polling_forever():
     backoff = 3
     while True:
         try:
-            logger.info("Starting Telegram polling... VERIFY_MODE=V2_AND_RPC")
+            logger.info("Starting Telegram polling... VERIFY_MODE=MANUAL_BINANCE_SHAM_AUTO_USDT")
             await dp.start_polling(bot, allowed_updates=dp.resolve_used_update_types())
             backoff = 3
         except asyncio.CancelledError:
@@ -1391,6 +1172,7 @@ async def main():
 
 if __name__ == "__main__":
     asyncio.run(main())
+
 
 
 
