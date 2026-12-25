@@ -26,7 +26,7 @@ logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s [%(levelname)s] %(message)s",
 )
-logger = logging.getLogger("alaa_bot")
+logger = logging.getLogger("vortex_mail_bot")
 
 API_TOKEN = os.environ["API_TOKEN"]
 SPREADSHEET_ID = os.environ["SPREADSHEET_ID"]
@@ -82,21 +82,28 @@ main_menu = ReplyKeyboardMarkup(
 )
 
 DEFAULT_SETTINGS = {
-    "support_username": "@Alaaa057",
+    "support_username": "@VortexMail_Support",
+    "channel_username": "VortexMailChannel",
     "sham_cash_address": "18a4c2941387daeaf0256639ffc705e8",
     "usdt_network": "BEP20",
     "usdt_address": "0xd22ccb682b5a8f1dbf6152882673b0130620cb11",
     "usd_rate": "145",
     "payment_methods": "بعد التحويل، اضغط على تحقق من الدفع وأرسل رقم العملية فقط.",
     "ref_percent": "5",
+    "aged_1w_1m_price": "0.75",
     "old_email_price": "0.60",
     "new_good_price": "0.45",
     "new_normal_price": "0.20",
     "domain_price": "0.12",
-    "welcome_text": "أهلاً بك في متجر الإيميلات الفوري! 📧✨",
+    "welcome_text": "أهلاً بك في متجر Vortex Mail! ⚡📧",
 }
 
 CATEGORY_META = {
+    "aged_1w_1m": {
+        "title": "⏳ إيميلات عمر (7-30 يوم)",
+        "price_key": "aged_1w_1m_price",
+        "warranty": "إيميلات بعمر تقريبي من أسبوع إلى شهر — كفالة 24 ساعة من تاريخ الشراء.",
+    },
     "old": {
         "title": "📁 إيميلات قديمة",
         "price_key": "old_email_price",
@@ -120,10 +127,11 @@ CATEGORY_META = {
 }
 
 WHEEL_WEIGHTS = [
-    ("domain", 25),
-    ("new_normal", 25),
-    ("new_good", 25),
-    ("old", 15),
+    ("domain", 22),
+    ("new_normal", 23),
+    ("new_good", 23),
+    ("old", 14),
+    ("aged_1w_1m", 8),
     ("none", 10),
 ]
 
@@ -132,6 +140,7 @@ WHEEL_LABELS = {
     "new_normal": "🆕 إيميل جديد جودة عادية",
     "new_good": "✨ إيميل جديد جودة ممتازة",
     "old": "📁 إيميل قديم",
+    "aged_1w_1m": "⏳ إيميل عمر (7-30 يوم)",
     "none": "😔 حظ أوفر",
 }
 
@@ -292,6 +301,16 @@ def classify_category(item_name: str) -> str:
     name = item_name.strip().lower()
     if "دومين" in name or "domain" in name:
         return "domain"
+    if (
+        "عمر" in name
+        or "aged" in name
+        or "7-30" in name
+        or "7–30" in name
+        or "اسبوع" in name
+        or "أسبوع" in name
+        or "شهر" in name
+    ):
+        return "aged_1w_1m"
     if "ممتاز" in name or "good" in name or "vip" in name:
         return "new_good"
     if "جديد" in name or "new" in name:
@@ -569,6 +588,7 @@ async def show_wheel_menu(message: types.Message):
         "• 🆕 إيميل جديد جودة عادية\n"
         "• ✨ إيميل جديد جودة ممتازة\n"
         "• 📁 إيميل قديم\n"
+        "• ⏳ إيميل عمر (7-30 يوم)\n"
         "• 😔 حظ أوفر\n\n"
         f"🎁 لفاتك المجانية: <b>{free_spins}</b>\n"
         f"📊 تقدم الشحن نحو لفة مجانية: <b>{progress:.2f}$ / {WHEEL_FREE_SPIN_STEP_USD:.0f}$</b>\n"
@@ -647,7 +667,7 @@ async def handle_wheel_spin(callback: types.CallbackQuery):
                             break
 
                 if chosen_idx is None:
-                    for fallback_cat in ("domain", "new_normal", "new_good", "old"):
+                    for fallback_cat in ("domain", "new_normal", "new_good", "old", "aged_1w_1m"):
                         for idx, r in enumerate(stock_rows[1:], start=2):
                             if len(r) >= 4 and r[3].strip().lower() == "available":
                                 if classify_category(r[0]) == fallback_cat and r[2].strip():
@@ -700,10 +720,11 @@ async def show_categories(message: types.Message):
 
     counts = {k: 0 for k in CATEGORY_META}
     for r in rows:
-        if len(r) >= 4 and r[3].strip().lower() == "available":
+        if len(r) >= 4 and r[3].strip().lower() == "available" and r[2].strip():
             cat = classify_category(r[0])
             counts[cat] = counts.get(cat, 0) + 1
 
+    p_aged = parse_price(settings["aged_1w_1m_price"])
     p_old = parse_price(settings["old_email_price"])
     p_good = parse_price(settings["new_good_price"])
     p_norm = parse_price(settings["new_normal_price"])
@@ -711,6 +732,7 @@ async def show_categories(message: types.Message):
 
     keyboard = InlineKeyboardMarkup(
         inline_keyboard=[
+            [InlineKeyboardButton(text=f"⏳ إيميلات عمر 7-30 يوم ({counts['aged_1w_1m']}) — {p_aged:.2f}$", callback_data="cat:aged_1w_1m")],
             [InlineKeyboardButton(text=f"📁 إيميلات قديمة ({counts['old']}) — {p_old:.2f}$", callback_data="cat:old")],
             [InlineKeyboardButton(text=f"✨ إيميلات جديدة ممتازة ({counts['new_good']}) — {p_good:.2f}$", callback_data="cat:new_good")],
             [InlineKeyboardButton(text=f"🆕 إيميلات جديدة عادية ({counts['new_normal']}) — {p_norm:.2f}$", callback_data="cat:new_normal")],
@@ -732,7 +754,7 @@ async def show_category_items(callback: types.CallbackQuery):
 
     available_count = 0
     for r in rows[1:]:
-        if len(r) >= 4 and r[3].strip().lower() == "available":
+        if len(r) >= 4 and r[3].strip().lower() == "available" and r[2].strip():
             if classify_category(r[0]) == cat:
                 available_count += 1
 
@@ -1034,8 +1056,10 @@ async def claim_referral_balance(callback: types.CallbackQuery):
 @dp.message(F.text == "🛠 الدعم الفني")
 async def support_info(message: types.Message):
     settings = await get_settings()
+    channel_user = settings["channel_username"].lstrip("@")
     await message.answer(
-        f"🛠 للدعم الفني تواصل مع:\n<code>{escape(settings['support_username'])}</code>",
+        f"🛠 للدعم الفني تواصل مع:\n<code>{escape(settings['support_username'])}</code>\n"
+        f"📢 القناة الرسمية: <code>@{escape(channel_user)}</code>",
         parse_mode="HTML",
         link_preview_options=NO_PREVIEW,
     )
@@ -1357,7 +1381,6 @@ async def handle_pending_proof_or_fallback(message: types.Message):
             await message.answer(msg, link_preview_options=NO_PREVIEW)
         return
 
-    # تحقق يدوي لـ binance_pay و sham_cash: رقم العملية فقط بدون صور
     if message.photo or message.document or message.video or message.audio or message.voice or message.sticker:
         await message.answer(
             "❌ لا يُقبل إرسال الصور أو الملفات. أرسل <b>رقم العملية فقط</b> كنص.",
@@ -1477,6 +1500,7 @@ async def main():
 
 if __name__ == "__main__":
     asyncio.run(main())
+
 
 
 
