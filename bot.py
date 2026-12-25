@@ -1056,10 +1056,20 @@ async def claim_referral_balance(callback: types.CallbackQuery):
 @dp.message(F.text == "🛠 الدعم الفني")
 async def support_info(message: types.Message):
     settings = await get_settings()
-    channel_user = settings["channel_username"].lstrip("@")
+    support_raw = settings["support_username"].strip() or "@VortexMail_Support"
+    support_user = support_raw.lstrip("@")
+    channel_user = settings["channel_username"].strip().lstrip("@") or "VortexMailChannel"
+
+    buttons = [
+        [InlineKeyboardButton(text="💬 التواصل مع الدعم الفني", url=f"https://t.me/{support_user}")],
+        [InlineKeyboardButton(text="📢 فتح القناة الرسمية", url=f"https://t.me/{channel_user}")],
+    ]
+    kb = InlineKeyboardMarkup(inline_keyboard=buttons)
+
     await message.answer(
-        f"🛠 للدعم الفني تواصل مع:\n<code>{escape(settings['support_username'])}</code>\n"
+        f"🛠 للدعم الفني تواصل مع:\n<code>@{escape(support_user)}</code>\n"
         f"📢 القناة الرسمية: <code>@{escape(channel_user)}</code>",
+        reply_markup=kb,
         parse_mode="HTML",
         link_preview_options=NO_PREVIEW,
     )
@@ -1500,6 +1510,7 @@ async def main():
 
 if __name__ == "__main__":
     asyncio.run(main())
+
 
 
 
