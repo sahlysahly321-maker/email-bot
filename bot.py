@@ -127,11 +127,11 @@ CATEGORY_META = {
 }
 
 WHEEL_WEIGHTS = [
-    ("domain", 22),
-    ("new_normal", 23),
-    ("new_good", 23),
-    ("old", 14),
-    ("aged_1w_1m", 8),
+    ("domain", 23),
+    ("new_normal", 22),
+    ("new_good", 20),
+    ("old", 10),
+    ("aged_1w_1m", 15),
     ("none", 10),
 ]
 
@@ -1500,6 +1500,7 @@ async def main():
 
 if __name__ == "__main__":
     asyncio.run(main())
+
 
 
 
