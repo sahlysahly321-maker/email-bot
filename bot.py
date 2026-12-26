@@ -440,7 +440,7 @@ async def settle_manual_payment(method: str, tx_id: str, uid: int, amount_usd: f
             try:
                 await bot.send_message(
                     admin_id,
-                    f"✅ شحن يدوي ({method_label}): <code>{uid}</code> | {amount_usd:.2f}$ | <code>{escape(tx_id)}</code>",
+                    f"✅ شحن ({method_label}): <code>{uid}</code> | {amount_usd:.2f}$ | <code>{escape(tx_id)}</code>",
                     parse_mode="HTML",
                     link_preview_options=NO_PREVIEW,
                 )
@@ -808,7 +808,7 @@ async def ask_buy_quantity(callback: types.CallbackQuery):
 @dp.message(F.text == "💳 شحن الرصيد وطرق الدفع")
 async def topup_menu(message: types.Message):
     rows = [
-        [InlineKeyboardButton(text="💳 شام كاش — تحقق يدوي (رقم عملية فقط)", callback_data="pay_method:sham_cash")],
+        [InlineKeyboardButton(text="💳 شام كاش — تحقق تلقائي (إشعارات)", callback_data="pay_method:sham_cash")],
         [InlineKeyboardButton(text="🪙 عملات رقمية USDT — تحقق تلقائي", callback_data="pay_method:usdt")],
         [InlineKeyboardButton(text="🟡 Binance Pay ID — تحقق يدوي (رقم عملية فقط)", callback_data="pay_method:binance_pay")],
     ]
@@ -829,11 +829,11 @@ async def show_sham_cash(callback: types.CallbackQuery):
 
     kb = InlineKeyboardMarkup(
         inline_keyboard=[
-            [InlineKeyboardButton(text="✅ تحقق من الدفع (رقم العملية فقط)", callback_data="verify_payment:sham_cash")]
+            [InlineKeyboardButton(text="✅ تحقق من الدفع (تلقائي / رقم العملية)", callback_data="verify_payment:sham_cash")]
         ]
     )
     await callback.message.answer(
-        "💳 <b>شام كاش (ShamCash) — تحقق يدوي</b>\n"
+        "💳 <b>شام كاش (ShamCash) — تحقق تلقائي</b>\n"
         "<i>اضغط على العنوان لنسخه</i>\n\n"
         f"العنوان:\n<code>{sham}</code>\n\n"
         f"💱 سعر الصرف: <b>1$ = {rate:.0f} ليرة</b>\n"
@@ -910,7 +910,10 @@ async def ask_payment_proof(callback: types.CallbackQuery):
     elif method == "binance_pay":
         msg = "🟡 <b>تحقق يدوي (Binance Pay):</b> أرسل الآن <b>رقم العملية فقط</b> كنص (ممنوع إرسال صور أو مرفقات)."
     else:
-        msg = "💳 <b>تحقق يدوي (شام كاش):</b> أرسل الآن <b>رقم العملية فقط</b> كنص (ممنوع إرسال صور أو مرفقات)."
+        msg = (
+            "💳 <b>تحقق تلقائي (شام كاش):</b> أرسل الآن <b>رقم العملية فقط</b> كنص ليتم مطابقته تلقائياً مع إشعار التطبيق "
+            "(وإذا تأخر يمر للمراجعة الاحتياطية)."
+        )
     await callback.message.answer(msg, parse_mode="HTML", link_preview_options=NO_PREVIEW)
     await callback.answer()
 
@@ -1448,10 +1451,10 @@ async def handle_pending_proof_or_fallback(message: types.Message):
         ]
     )
     admin_text = (
-        f"🔔 <b>طلب شحن {escape(method_label)} (تحقق يدوي)</b>\n"
+        f"🔔 <b>طلب شحن {escape(method_label)} (بانتظار المطابقة/التأكيد)</b>\n"
         f"👤 المستخدم: <code>{uid}</code> — {user_label}\n"
         f"🔖 رقم العملية: <code>{escape(tx_id)}</code>\n"
-        "اضغط <b>تحديد المبلغ وإرسال</b> ثم اكتب المبلغ ليُضاف ويُبلَّغ المستخدم."
+        "يتم اعتماده تلقائياً عند وصول إشعار شام كاش المطابق، أو اضغط <b>تحديد المبلغ وإرسال</b> يدوياً."
     )
 
     for admin_id in ADMIN_IDS:
@@ -1467,7 +1470,7 @@ async def handle_pending_proof_or_fallback(message: types.Message):
             pass
 
     await message.answer(
-        "✅ تم إرسال رقم العملية للمراجعة اليدوية. سيتم إشعارك فور تحديد المبلغ واعتماد الرصيد.",
+        "✅ تم تسجيل رقم العملية للمطابقة التلقائية مع إشعار شام كاش (وسيتم إشعارك فور الاعتماد).",
         parse_mode="HTML",
         link_preview_options=NO_PREVIEW,
     )
@@ -1614,6 +1617,7 @@ async def main():
 
 if __name__ == "__main__":
     asyncio.run(main())
+
 
 
 
