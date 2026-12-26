@@ -338,6 +338,29 @@ async def update_shamcash_log_status(dedup_key: str, status: str, matched_user_i
                 break
 
 
+async def find_unmatched_shamcash_in_sheet(min_usd: float) -> tuple[str, float] | None:
+    cutoff_ts = time.time() - SHAMCASH_MATCH_WINDOW_SEC
+    async with sheets_lock:
+        rows = SHAMCASH_LOGS_WS.get_all_values()
+    for row_idx in range(len(rows) - 1, 0, -1):
+        r = rows[row_idx]
+        if len(r) < 7:
+            continue
+        created_str, dedup_key, _title, _msg, amt_str, _tx, status = r[:7]
+        if status.strip().lower() != "unmatched":
+            continue
+        try:
+            dt = datetime.strptime(created_str.strip(), "%Y-%m-%d %H:%M:%S").replace(tzinfo=DAMASCUS_TZ)
+            if dt.timestamp() < cutoff_ts:
+                break
+        except ValueError:
+            continue
+        amt = parse_price(amt_str)
+        if amt >= min_usd:
+            return dedup_key.strip(), amt
+    return None
+
+
 async def get_or_create_user(user: types.User, ref_by: str = "") -> dict:
     async with sheets_lock:
         rows = USERS_WS.get_all_values()
@@ -1555,6 +1578,22 @@ async def handle_pending_proof_or_fallback(message: types.Message):
                     await message.answer(f"❌ {msg}", link_preview_options=NO_PREVIEW)
                 return
 
+            sheet_match = await find_unmatched_shamcash_in_sheet(MIN_DEPOSIT_USD)
+            if sheet_match is not None:
+                dedup_key, amount_usd = sheet_match
+                ok, msg = await settle_manual_payment(
+                    "sham_cash",
+                    tx_id,
+                    uid,
+                    amount_usd,
+                    source_type="reverse_match_sheet",
+                )
+                if ok:
+                    await update_shamcash_log_status(dedup_key, "matched", uid)
+                if not ok:
+                    await message.answer(f"❌ {msg}", link_preview_options=NO_PREVIEW)
+                return
+
     req_id = uuid.uuid4().hex[:10]
     user_label = format_tg_user_label(message.from_user)
     method_label = "Binance Pay ID" if method == "binance_pay" else "شام كاش (ShamCash)"
@@ -1655,11 +1694,18 @@ async def shamcash_webhook_handler(request: web.Request) -> web.Response:
     if not combined:
         return web.json_response({"ok": False, "error": "empty_notification"}, status=400)
 
-    logger.info("ShamCash webhook received | pkg=%s | title=%s | msg=%s", pkg, title, message)
-
     settings = await get_settings()
     rate = parse_price(settings["usd_rate"]) or 145.0
     amount_usd, tx_id = extract_shamcash_fields(combined, usd_rate=rate)
+    logger.info(
+        "ShamCash webhook received | pkg=%s | rate=%.2f | amount_usd=%.2f | title=%s | msg=%s",
+        pkg,
+        rate,
+        amount_usd,
+        title,
+        message,
+    )
+
     dedup_key = f"shamcash_notif:{tx_id.lower()}" if tx_id else f"shamcash_notif_hash:{stable_text_hash(combined)}"
 
     if await is_payment_used(dedup_key):
@@ -1738,7 +1784,7 @@ async def shamcash_webhook_handler(request: web.Request) -> web.Response:
                 "📲 <b>إشعار شام كاش وصل عبر Webhook (بانتظار المطابقة)</b>\n"
                 f"• العنوان: <code>{escape(title or '-')}</code>\n"
                 f"• النص: <code>{escape(message or '-')}</code>\n"
-                f"• المبلغ المقدر: <b>{amount_usd:.2f}$</b> | رقم العملية: <code>{escape(tx_id or '-')}</code>",
+                f"• المبلغ المقدر: <b>{amount_usd:.2f}$</b> (سعر الصرف {rate:.0f}) | رقم العملية: <code>{escape(tx_id or '-')}</code>",
                 parse_mode="HTML",
                 link_preview_options=NO_PREVIEW,
             )
@@ -1786,6 +1832,7 @@ async def main():
 
 if __name__ == "__main__":
     asyncio.run(main())
+
 
 
 
