@@ -1,4 +1,5 @@
 import asyncio
+import hmac
 import json
 import logging
 import os
@@ -34,6 +35,7 @@ CREDS_JSON = os.environ["GOOGLE_CREDENTIALS_JSON"]
 BSCSCAN_API_KEY = os.environ.get("BSCSCAN_API_KEY", "").strip()
 ETHERSCAN_API_KEY = os.environ.get("ETHERSCAN_API_KEY", "").strip()
 BINANCE_PAY_ID = os.environ.get("BINANCE_PAY_ID", "").strip()
+SHAMCASH_WEBHOOK_SECRET = os.environ.get("SHAMCASH_WEBHOOK_SECRET", "").strip()
 
 USDT_BEP20_CONTRACT = "0x55d398326f99059fF775485246999027B3197955".lower()
 USDT_DECIMALS = 18
@@ -133,20 +135,20 @@ CATEGORY_META = {
 }
 
 WHEEL_WEIGHTS = [
-    ("domain", 20),
-    ("outlook", 20),
+    ("domain", 23),
+    ("new_normal", 22),
     ("new_good", 20),
-    ("aged_1w_1m", 15),
     ("old", 10),
-    ("none", 15),
+    ("aged_1w_1m", 15),
+    ("none", 10),
 ]
 
 WHEEL_LABELS = {
     "domain": "🌐 حساب دومين",
-    "outlook": "📨 إيميل أوتلوك (Outlook)",
+    "new_normal": "🆕 إيميل جديد جودة عادية",
     "new_good": "✨ إيميل جديد جودة ممتازة",
-    "aged_1w_1m": "⏳ إيميل عمر (7-30 يوم)",
     "old": "📁 إيميل قديم",
+    "aged_1w_1m": "⏳ إيميل عمر (7-30 يوم)",
     "none": "😔 حظ أوفر",
 }
 
@@ -593,10 +595,10 @@ async def show_wheel_menu(message: types.Message):
         f"🏅 سوف تحصل على لفة مجانية على العجلة عبر كل عملية شحن بمبلغ {WHEEL_FREE_SPIN_STEP_USD:.0f}$.\n\n"
         "🏆 فرصة لربح نوع واحد من هذه الإيميلات أو الحسابات:\n"
         "• 🌐 حساب دومين\n"
-        "• 📨 إيميل أوتلوك (Outlook)\n"
+        "• 🆕 إيميل جديد جودة عادية\n"
         "• ✨ إيميل جديد جودة ممتازة\n"
-        "• ⏳ إيميل عمر (7-30 يوم)\n"
         "• 📁 إيميل قديم\n"
+        "• ⏳ إيميل عمر (7-30 يوم)\n"
         "• 😔 حظ أوفر\n\n"
         f"🎁 لفاتك المجانية: <b>{free_spins}</b>\n"
         f"📊 تقدم الشحن نحو لفة مجانية: <b>{progress:.2f}$ / {WHEEL_FREE_SPIN_STEP_USD:.0f}$</b>\n"
@@ -675,7 +677,7 @@ async def handle_wheel_spin(callback: types.CallbackQuery):
                             break
 
                 if chosen_idx is None:
-                    for fallback_cat in ("domain", "outlook", "new_good", "aged_1w_1m", "old"):
+                    for fallback_cat in ("domain", "new_normal", "new_good", "old", "aged_1w_1m"):
                         for idx, r in enumerate(stock_rows[1:], start=2):
                             if len(r) >= 4 and r[3].strip().lower() == "available":
                                 if classify_category(r[0]) == fallback_cat and r[2].strip():
@@ -1483,6 +1485,97 @@ async def block_banned_updates(handler, event, data):
     return await handler(event, data)
 
 
+def extract_shamcash_fields(text: str, usd_rate: float = 145.0) -> tuple[float, str]:
+    cleaned = text.replace(",", "")
+    amount = 0.0
+    m_usd = re.search(r"(\d+(?:\.\d+)?)\s*(?:\$|usd)", cleaned, re.I)
+    m_syp = re.search(r"(\d+(?:\.\d+)?)\s*(?:syp|ليرة|ل\.س)", cleaned, re.I)
+    if m_usd:
+        amount = round(float(m_usd.group(1)), 2)
+    elif m_syp:
+        syp_val = float(m_syp.group(1))
+        rate = usd_rate if usd_rate > 0 else 145.0
+        amount = round(syp_val / rate, 2)
+    else:
+        m_num = re.search(r"(\d+(?:\.\d+)?)", cleaned)
+        if m_num:
+            amount = round(float(m_num.group(1)), 2)
+
+    m_tx = re.search(r"(?:ref|tx|id|عملية|رقم|txn)\s*[:#-]?\s*([A-Za-z0-9_-]{5,64})", text, re.I)
+    tx_id = m_tx.group(1).strip() if m_tx else ""
+    return amount, tx_id
+
+
+async def shamcash_webhook_handler(request: web.Request) -> web.Response:
+    secret = request.headers.get("X-Webhook-Secret", "").strip()
+    if not SHAMCASH_WEBHOOK_SECRET or not hmac.compare_digest(secret, SHAMCASH_WEBHOOK_SECRET):
+        return web.json_response({"ok": False, "error": "unauthorized"}, status=401)
+
+    try:
+        payload = await request.json()
+    except Exception:
+        return web.json_response({"ok": False, "error": "invalid_json"}, status=400)
+
+    if not isinstance(payload, dict):
+        return web.json_response({"ok": False, "error": "invalid_payload"}, status=400)
+
+    pkg = str(payload.get("package", "")).strip()
+    title = str(payload.get("title", "")).strip()
+    message = str(payload.get("message", "")).strip()
+    combined = f"{title}\n{message}".strip()
+
+    if not combined:
+        return web.json_response({"ok": False, "error": "empty_notification"}, status=400)
+
+    logger.info("ShamCash webhook received | pkg=%s | title=%s | msg=%s", pkg, title, message)
+
+    settings = await get_settings()
+    rate = parse_price(settings["usd_rate"]) or 145.0
+    amount_usd, tx_id = extract_shamcash_fields(combined, usd_rate=rate)
+    dedup_key = f"shamcash_notif:{tx_id.lower()}" if tx_id else f"shamcash_notif_hash:{abs(hash(combined))}"
+
+    if await is_payment_used(dedup_key):
+        return web.json_response({"ok": True, "status": "duplicate"}, status=200)
+
+    matched_req_id = None
+    matched_req = None
+    for req_id, req in pending_manual_requests.items():
+        if req.get("status") == "pending" and req.get("method") == "sham_cash":
+            if tx_id and req.get("tx_id", "").lower() == tx_id.lower():
+                matched_req_id = req_id
+                matched_req = req
+                break
+            if matched_req is None:
+                matched_req_id = req_id
+                matched_req = req
+
+    if matched_req and amount_usd >= MIN_DEPOSIT_USD:
+        matched_req["status"] = "approved"
+        for admin_id, waiting_id in list(admin_waiting_amount.items()):
+            if waiting_id == matched_req_id:
+                admin_waiting_amount.pop(admin_id, None)
+        await mark_payment_used(dedup_key, "sham_cash_auto", matched_req["user_id"], amount_usd)
+        ok, msg = await settle_manual_payment("sham_cash", matched_req["tx_id"], matched_req["user_id"], amount_usd)
+        return web.json_response({"ok": ok, "status": "matched_and_credited", "message": msg}, status=200)
+
+    await mark_payment_used(dedup_key, "sham_cash_notif", 0, amount_usd)
+    for admin_id in ADMIN_IDS:
+        try:
+            await bot.send_message(
+                admin_id,
+                "📲 <b>إشعار شام كاش وصل عبر Webhook (بانتظار المطابقة)</b>\n"
+                f"• العنوان: <code>{escape(title or '-')}</code>\n"
+                f"• النص: <code>{escape(message or '-')}</code>\n"
+                f"• المبلغ المقدر: <b>{amount_usd:.2f}$</b> | رقم العملية: <code>{escape(tx_id or '-')}</code>",
+                parse_mode="HTML",
+                link_preview_options=NO_PREVIEW,
+            )
+        except Exception:
+            pass
+
+    return web.json_response({"ok": True, "status": "logged_for_review", "amount_usd": amount_usd}, status=200)
+
+
 async def health_check(request):
     return web.Response(text="OK")
 
@@ -1490,6 +1583,7 @@ async def health_check(request):
 async def start_web_server():
     app = web.Application()
     app.router.add_get("/", health_check)
+    app.router.add_post("/webhook/shamcash", shamcash_webhook_handler)
     runner = web.AppRunner(app)
     await runner.setup()
     port = int(os.environ.get("PORT", 10000))
@@ -1520,6 +1614,7 @@ async def main():
 
 if __name__ == "__main__":
     asyncio.run(main())
+
 
 
 
