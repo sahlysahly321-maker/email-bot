@@ -558,10 +558,37 @@ def prune_old_shamcash_notifications(now_ts: float):
 
 async def find_recent_unmatched_sheet_log(now_ts: float, tx_id: str) -> dict | None:
     target_tx = (tx_id or "").strip().lower()
-    if not target_tx:
-        return None
     async with sheets_lock:
         rows = SHAMCASH_LOGS_WS.get_all_values()
+
+    # 1) محاولة مطابقة حرفية لـ tx_id إذا كان موجوداً في الشيت
+    if target_tx:
+        for idx in range(len(rows) - 1, 0, -1):
+            row = rows[idx]
+            if len(row) < 7:
+                continue
+            created_at = row[0].strip()
+            dedup_key = row[1].strip()
+            amount_usd = parse_price(row[4])
+            row_tx_id = row[5].strip()
+            status = row[6].strip().lower()
+            if status != "unmatched" or not row_tx_id or row_tx_id.lower() != target_tx:
+                continue
+            if amount_usd < MIN_DEPOSIT_USD or amount_usd > AUTO_MATCH_MAX_USD:
+                continue
+            ts = parse_damascus_epoch(created_at)
+            if ts is not None and abs(now_ts - ts) <= SHAMCASH_MATCH_WINDOW_SEC:
+                return {
+                    "ts": ts,
+                    "dedup_key": dedup_key,
+                    "amount_usd": amount_usd,
+                    "tx_id": row_tx_id,
+                    "status": "unmatched",
+                    "title": row[2].strip() if len(row) > 2 else "",
+                    "message": row[3].strip() if len(row) > 3 else "",
+                }
+
+    # 2) احتياطي: أحدث إشعار غير مطابق ضمن النافذة الزمنية عندما لا يرسل شام كاش tx_id في الإشعار
     for idx in range(len(rows) - 1, 0, -1):
         row = rows[idx]
         if len(row) < 7:
@@ -569,11 +596,8 @@ async def find_recent_unmatched_sheet_log(now_ts: float, tx_id: str) -> dict | N
         created_at = row[0].strip()
         dedup_key = row[1].strip()
         amount_usd = parse_price(row[4])
-        row_tx_id = row[5].strip()
         status = row[6].strip().lower()
         if status != "unmatched":
-            continue
-        if not row_tx_id or row_tx_id.lower() != target_tx:
             continue
         if amount_usd < MIN_DEPOSIT_USD or amount_usd > AUTO_MATCH_MAX_USD:
             continue
@@ -583,7 +607,7 @@ async def find_recent_unmatched_sheet_log(now_ts: float, tx_id: str) -> dict | N
                 "ts": ts,
                 "dedup_key": dedup_key,
                 "amount_usd": amount_usd,
-                "tx_id": row_tx_id,
+                "tx_id": row[5].strip(),
                 "status": "unmatched",
                 "title": row[2].strip() if len(row) > 2 else "",
                 "message": row[3].strip() if len(row) > 3 else "",
@@ -1584,6 +1608,8 @@ async def handle_pending_proof_or_fallback(message: types.Message):
             now_ts = now_utc_epoch()
             prune_old_shamcash_notifications(now_ts)
             matched_notif = None
+
+            # 1) مطابقة حرفية لـ tx_id إن وجد
             for notif in recent_shamcash_notifications:
                 if (
                     notif["status"] == "unmatched"
@@ -1593,6 +1619,16 @@ async def handle_pending_proof_or_fallback(message: types.Message):
                 ):
                     matched_notif = notif
                     break
+
+            # 2) احتياطي: أحدث إشعار غير مطابق ضمن النافذة الزمنية (عندما لا يطبع شام كاش tx_id في الإشعار)
+            if matched_notif is None:
+                for notif in reversed(recent_shamcash_notifications):
+                    if (
+                        notif["status"] == "unmatched"
+                        and MIN_DEPOSIT_USD <= notif["amount_usd"] <= AUTO_MATCH_MAX_USD
+                    ):
+                        matched_notif = notif
+                        break
 
             if matched_notif is None:
                 matched_notif = await find_recent_unmatched_sheet_log(now_ts, tx_id)
@@ -1607,17 +1643,17 @@ async def handle_pending_proof_or_fallback(message: types.Message):
                     tx_id,
                     uid,
                     amount_usd,
-                    source_type="reverse_match",
+                    source_type="auto_tx_match",
                 )
                 if ok:
                     if dedup_key:
                         await update_shamcash_log_status(dedup_key, "matched", uid)
-                    logger.info("ShamCash reverse-matched user=%s amount=%.2f dedup_key=%s", uid, amount_usd, dedup_key)
+                    logger.info("ShamCash matched user=%s amount=%.2f tx_id=%s dedup_key=%s", uid, amount_usd, tx_id, dedup_key)
                 else:
                     await message.answer(f"❌ {msg}", link_preview_options=NO_PREVIEW)
                 return
 
-            logger.info("ShamCash reverse-match skipped: reason=no_exact_tx_match user=%s tx_id=%s", uid, tx_id)
+            logger.info("ShamCash match skipped: reason=no_recent_unmatched user=%s tx_id=%s", uid, tx_id)
 
     req_id = uuid.uuid4().hex[:10]
     user_label = format_tg_user_label(message.from_user)
@@ -1643,7 +1679,7 @@ async def handle_pending_proof_or_fallback(message: types.Message):
         f"🔔 <b>طلب شحن {escape(method_label)} (بانتظار المطابقة/التأكيد)</b>\n"
         f"👤 المستخدم: <code>{uid}</code> — {user_label}\n"
         f"🔖 رقم العملية: <code>{escape(tx_id)}</code>\n"
-        "يتم اعتماده تلقائياً عند وصول إشعار شام كاش يحمل نفس رقم العملية، أو اضغط <b>تحديد المبلغ وإرسال</b> يدوياً."
+        "يتم اعتماده تلقائياً عند وصول إشعار شام كاش المطابق، أو اضغط <b>تحديد المبلغ وإرسال</b> يدوياً."
     )
 
     for admin_id in ADMIN_IDS:
@@ -1659,7 +1695,7 @@ async def handle_pending_proof_or_fallback(message: types.Message):
             pass
 
     await message.answer(
-        "✅ تم تسجيل رقم العملية وسيتم التحقق منه واعتماد الرصيد تلقائياً عند تطابق رقم العملية.",
+        "✅ تم تسجيل رقم العملية وسيتم التحقق منه واعتماد الرصيد تلقائياً.",
         parse_mode="HTML",
         link_preview_options=NO_PREVIEW,
     )
@@ -1748,7 +1784,6 @@ async def shamcash_webhook_handler(request: web.Request) -> web.Response:
 
         matched_req_id = None
         matched_req = None
-        # لا مطابقة تلقائية إلا إذا وُجد tx_id وطابق الطلب المعلّق حرفياً
         if tx_id:
             for req_id, req in pending_manual_requests.items():
                 if (
@@ -1827,11 +1862,9 @@ async def shamcash_webhook_handler(request: web.Request) -> web.Response:
         logger.exception("ShamCash sheet write failed (unmatched): %s", exc)
 
     reason = (
-        "missing_tx_id"
-        if not tx_id
-        else "amount_out_of_range"
+        "amount_out_of_range"
         if not (MIN_DEPOSIT_USD <= amount_usd <= AUTO_MATCH_MAX_USD)
-        else "no_exact_pending_shamcash_request"
+        else "no_pending_shamcash_request"
     )
     logger.info("ShamCash webhook logged unmatched: reason=%s amount=%.2f tx_id=%s dedup_key=%s", reason, amount_usd, tx_id, dedup_key)
 
@@ -1839,7 +1872,7 @@ async def shamcash_webhook_handler(request: web.Request) -> web.Response:
         try:
             await bot.send_message(
                 admin_id,
-                "📲 <b>إشعار شام كاش وصل عبر Webhook (بانتظار المطابقة برقم العملية)</b>\n"
+                "📲 <b>إشعار شام كاش وصل عبر Webhook (بانتظار المطابقة)</b>\n"
                 f"• العنوان: <code>{escape(title or '-')}</code>\n"
                 f"• النص: <code>{escape(message or '-')}</code>\n"
                 f"• المبلغ المقدر: <b>{amount_usd:.2f}$</b> | رقم العملية: <code>{escape(tx_id or '-')}</code>",
@@ -1893,6 +1926,7 @@ async def main():
 
 if __name__ == "__main__":
     asyncio.run(main())
+
 
 
 
