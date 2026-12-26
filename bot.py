@@ -95,6 +95,7 @@ DEFAULT_SETTINGS = {
     "new_good_price": "0.45",
     "new_normal_price": "0.20",
     "domain_price": "0.12",
+    "outlook_price": "0.12",
     "welcome_text": "أهلاً بك في متجر Vortex Mail! ⚡📧",
 }
 
@@ -123,6 +124,11 @@ CATEGORY_META = {
         "title": "🌐 حسابات دومين",
         "price_key": "domain_price",
         "warranty": "كفالة 24 ساعة من تاريخ الشراء.",
+    },
+    "outlook": {
+        "title": "📨 إيميلات أوتلوك (Outlook)",
+        "price_key": "outlook_price",
+        "warranty": "كفالة أسبوع (7 أيام) من تاريخ الشراء.",
     },
 }
 
@@ -299,6 +305,8 @@ async def get_or_create_user(user: types.User, ref_by: str = "") -> dict:
 
 def classify_category(item_name: str) -> str:
     name = item_name.strip().lower()
+    if "اوتلوك" in name or "أوتلوك" in name or "outlook" in name or "hotmail" in name:
+        return "outlook"
     if "دومين" in name or "domain" in name:
         return "domain"
     if (
@@ -729,6 +737,7 @@ async def show_categories(message: types.Message):
     p_good = parse_price(settings["new_good_price"])
     p_norm = parse_price(settings["new_normal_price"])
     p_dom = parse_price(settings["domain_price"])
+    p_out = parse_price(settings["outlook_price"])
 
     keyboard = InlineKeyboardMarkup(
         inline_keyboard=[
@@ -737,6 +746,7 @@ async def show_categories(message: types.Message):
             [InlineKeyboardButton(text=f"✨ إيميلات جديدة ممتازة ({counts['new_good']}) — {p_good:.2f}$", callback_data="cat:new_good")],
             [InlineKeyboardButton(text=f"🆕 إيميلات جديدة عادية ({counts['new_normal']}) — {p_norm:.2f}$", callback_data="cat:new_normal")],
             [InlineKeyboardButton(text=f"🌐 حسابات دومين ({counts['domain']}) — {p_dom:.2f}$", callback_data="cat:domain")],
+            [InlineKeyboardButton(text=f"📨 إيميلات أوتلوك ({counts['outlook']}) — {p_out:.2f}$", callback_data="cat:outlook")],
         ]
     )
     await message.answer("اختر فئة الإيميلات لعرض الشروط والمخزون:", reply_markup=keyboard)
@@ -1510,6 +1520,7 @@ async def main():
 
 if __name__ == "__main__":
     asyncio.run(main())
+
 
 
 
