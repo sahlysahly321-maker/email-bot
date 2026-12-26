@@ -8,7 +8,7 @@ import random
 import re
 import time
 import uuid
-from datetime import datetime
+from datetime import datetime, timezone
 from html import escape
 from zoneinfo import ZoneInfo
 import aiohttp
@@ -42,10 +42,11 @@ SHAMCASH_WEBHOOK_SECRET = os.environ.get("SHAMCASH_WEBHOOK_SECRET", "").strip()
 USDT_BEP20_CONTRACT = "0x55d398326f99059fF775485246999027B3197955".lower()
 USDT_DECIMALS = 18
 MIN_DEPOSIT_USD = 0.25
+AUTO_MATCH_MAX_USD = 50.0
 MAX_BULK_QTY = 100
 WHEEL_SPIN_COST_USD = 0.35
 WHEEL_FREE_SPIN_STEP_USD = 5.0
-SHAMCASH_MATCH_WINDOW_SEC = 600
+SHAMCASH_MATCH_WINDOW_SEC = 300  # 5 دقائق
 DAMASCUS_TZ = ZoneInfo("Asia/Damascus")
 NO_PREVIEW = LinkPreviewOptions(is_disabled=True)
 
@@ -184,6 +185,23 @@ SHAMCASH_LOG_HEADERS = [
 
 def now_damascus_str() -> str:
     return datetime.now(DAMASCUS_TZ).strftime("%Y-%m-%d %H:%M:%S")
+
+
+def now_utc_epoch() -> float:
+    return time.time()
+
+
+def parse_damascus_epoch(ts_str: str) -> float | None:
+    raw = (ts_str or "").strip()
+    if not raw:
+        return None
+    for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M"):
+        try:
+            dt = datetime.strptime(raw, fmt).replace(tzinfo=DAMASCUS_TZ)
+            return dt.astimezone(timezone.utc).timestamp()
+        except ValueError:
+            continue
+    return None
 
 
 def stable_text_hash(text: str) -> str:
@@ -336,29 +354,6 @@ async def update_shamcash_log_status(dedup_key: str, status: str, matched_user_i
                 SHAMCASH_LOGS_WS.update_cell(row_num, 7, status)
                 SHAMCASH_LOGS_WS.update_cell(row_num, 8, str(matched_user_id))
                 break
-
-
-async def find_unmatched_shamcash_in_sheet(min_usd: float) -> tuple[str, float] | None:
-    cutoff_ts = time.time() - SHAMCASH_MATCH_WINDOW_SEC
-    async with sheets_lock:
-        rows = SHAMCASH_LOGS_WS.get_all_values()
-    for row_idx in range(len(rows) - 1, 0, -1):
-        r = rows[row_idx]
-        if len(r) < 7:
-            continue
-        created_str, dedup_key, _title, _msg, amt_str, _tx, status = r[:7]
-        if status.strip().lower() != "unmatched":
-            continue
-        try:
-            dt = datetime.strptime(created_str.strip(), "%Y-%m-%d %H:%M:%S").replace(tzinfo=DAMASCUS_TZ)
-            if dt.timestamp() < cutoff_ts:
-                break
-        except ValueError:
-            continue
-        amt = parse_price(amt_str)
-        if amt >= min_usd:
-            return dedup_key.strip(), amt
-    return None
 
 
 async def get_or_create_user(user: types.User, ref_by: str = "") -> dict:
@@ -559,6 +554,36 @@ def prune_old_shamcash_notifications(now_ts: float):
     recent_shamcash_notifications[:] = [
         n for n in recent_shamcash_notifications if n["ts"] >= cutoff
     ]
+
+
+async def find_recent_unmatched_sheet_log(now_ts: float) -> dict | None:
+    async with sheets_lock:
+        rows = SHAMCASH_LOGS_WS.get_all_values()
+    for idx in range(len(rows) - 1, 0, -1):
+        row = rows[idx]
+        if len(row) < 7:
+            continue
+        created_at = row[0].strip()
+        dedup_key = row[1].strip()
+        amount_usd = parse_price(row[4])
+        tx_id = row[5].strip()
+        status = row[6].strip().lower()
+        if status != "unmatched":
+            continue
+        if amount_usd < MIN_DEPOSIT_USD or amount_usd > AUTO_MATCH_MAX_USD:
+            continue
+        ts = parse_damascus_epoch(created_at)
+        if ts is not None and abs(now_ts - ts) <= SHAMCASH_MATCH_WINDOW_SEC:
+            return {
+                "ts": ts,
+                "dedup_key": dedup_key,
+                "amount_usd": amount_usd,
+                "tx_id": tx_id,
+                "status": "unmatched",
+                "title": row[2].strip() if len(row) > 2 else "",
+                "message": row[3].strip() if len(row) > 3 else "",
+            }
+    return None
 
 
 async def safe_json_get(session: aiohttp.ClientSession, url: str, params: dict) -> dict | None:
@@ -1551,14 +1576,20 @@ async def handle_pending_proof_or_fallback(message: types.Message):
 
     if method == "sham_cash":
         async with shamcash_match_lock:
-            now_ts = time.time()
+            now_ts = now_utc_epoch()
             prune_old_shamcash_notifications(now_ts)
             matched_notif = None
             for notif in recent_shamcash_notifications:
-                if notif["status"] == "unmatched" and notif["amount_usd"] >= MIN_DEPOSIT_USD:
+                if (
+                    notif["status"] == "unmatched"
+                    and MIN_DEPOSIT_USD <= notif["amount_usd"] <= AUTO_MATCH_MAX_USD
+                ):
                     if not notif["tx_id"] or notif["tx_id"].lower() == tx_id.lower():
                         matched_notif = notif
                         break
+
+            if matched_notif is None:
+                matched_notif = await find_recent_unmatched_sheet_log(now_ts)
 
             if matched_notif is not None:
                 matched_notif["status"] = "matched"
@@ -1572,27 +1603,15 @@ async def handle_pending_proof_or_fallback(message: types.Message):
                     amount_usd,
                     source_type="reverse_match",
                 )
-                if ok and dedup_key:
-                    await update_shamcash_log_status(dedup_key, "matched", uid)
-                if not ok:
+                if ok:
+                    if dedup_key:
+                        await update_shamcash_log_status(dedup_key, "matched", uid)
+                    logger.info("ShamCash reverse-matched user=%s amount=%.2f dedup_key=%s", uid, amount_usd, dedup_key)
+                else:
                     await message.answer(f"❌ {msg}", link_preview_options=NO_PREVIEW)
                 return
 
-            sheet_match = await find_unmatched_shamcash_in_sheet(MIN_DEPOSIT_USD)
-            if sheet_match is not None:
-                dedup_key, amount_usd = sheet_match
-                ok, msg = await settle_manual_payment(
-                    "sham_cash",
-                    tx_id,
-                    uid,
-                    amount_usd,
-                    source_type="reverse_match_sheet",
-                )
-                if ok:
-                    await update_shamcash_log_status(dedup_key, "matched", uid)
-                if not ok:
-                    await message.answer(f"❌ {msg}", link_preview_options=NO_PREVIEW)
-                return
+            logger.info("ShamCash reverse-match skipped: reason=no_recent_unmatched user=%s tx_id=%s", uid, tx_id)
 
     req_id = uuid.uuid4().hex[:10]
     user_label = format_tg_user_label(message.from_user)
@@ -1697,6 +1716,8 @@ async def shamcash_webhook_handler(request: web.Request) -> web.Response:
     settings = await get_settings()
     rate = parse_price(settings["usd_rate"]) or 145.0
     amount_usd, tx_id = extract_shamcash_fields(combined, usd_rate=rate)
+    dedup_key = f"shamcash_notif:{tx_id.lower()}" if tx_id else f"shamcash_notif_hash:{stable_text_hash(combined)}"
+
     logger.info(
         "ShamCash webhook received | pkg=%s | rate=%.2f | amount_usd=%.2f | title=%s | msg=%s",
         pkg,
@@ -1706,13 +1727,12 @@ async def shamcash_webhook_handler(request: web.Request) -> web.Response:
         message,
     )
 
-    dedup_key = f"shamcash_notif:{tx_id.lower()}" if tx_id else f"shamcash_notif_hash:{stable_text_hash(combined)}"
-
     if await is_payment_used(dedup_key):
+        logger.info("ShamCash webhook duplicate ignored: dedup_key=%s", dedup_key)
         return web.json_response({"ok": True, "status": "duplicate"}, status=200)
 
     async with shamcash_match_lock:
-        now_ts = time.time()
+        now_ts = now_utc_epoch()
         prune_old_shamcash_notifications(now_ts)
 
         matched_req_id = None
@@ -1727,7 +1747,7 @@ async def shamcash_webhook_handler(request: web.Request) -> web.Response:
                     matched_req_id = req_id
                     matched_req = req
 
-        if matched_req and amount_usd >= MIN_DEPOSIT_USD:
+        if matched_req and MIN_DEPOSIT_USD <= amount_usd <= AUTO_MATCH_MAX_USD:
             matched_req["status"] = "approved"
             for admin_id, waiting_id in list(admin_waiting_amount.items()):
                 if waiting_id == matched_req_id:
@@ -1739,21 +1759,32 @@ async def shamcash_webhook_handler(request: web.Request) -> web.Response:
                 amount_usd,
                 source_type="auto_shamcash",
             )
-            await append_shamcash_log(
-                dedup_key=dedup_key,
-                title=title,
-                message=message,
-                amount_usd=amount_usd,
-                tx_id=tx_id,
-                status="matched",
-                matched_user_id=matched_req["user_id"],
-            )
+            try:
+                await append_shamcash_log(
+                    dedup_key=dedup_key,
+                    title=title,
+                    message=message,
+                    amount_usd=amount_usd,
+                    tx_id=tx_id,
+                    status="matched",
+                    matched_user_id=matched_req["user_id"],
+                )
+            except Exception as exc:
+                logger.exception("ShamCash sheet write failed (matched): %s", exc)
+
             ok, msg = await settle_manual_payment(
                 "sham_cash",
                 matched_req["tx_id"],
                 matched_req["user_id"],
                 amount_usd,
                 source_type="auto_shamcash",
+            )
+            logger.info(
+                "ShamCash auto-matched: user=%s amount=%.2f ok=%s dedup_key=%s",
+                matched_req["user_id"],
+                amount_usd,
+                ok,
+                dedup_key,
             )
             return web.json_response({"ok": ok, "status": "matched_and_credited", "message": msg}, status=200)
 
@@ -1768,15 +1799,26 @@ async def shamcash_webhook_handler(request: web.Request) -> web.Response:
         })
 
     await mark_payment_used(dedup_key, "sham_cash_notif", 0, amount_usd, source_type="webhook_log")
-    await append_shamcash_log(
-        dedup_key=dedup_key,
-        title=title,
-        message=message,
-        amount_usd=amount_usd,
-        tx_id=tx_id,
-        status="unmatched",
-        matched_user_id=0,
+    try:
+        await append_shamcash_log(
+            dedup_key=dedup_key,
+            title=title,
+            message=message,
+            amount_usd=amount_usd,
+            tx_id=tx_id,
+            status="unmatched",
+            matched_user_id=0,
+        )
+    except Exception as exc:
+        logger.exception("ShamCash sheet write failed (unmatched): %s", exc)
+
+    reason = (
+        "amount_out_of_range"
+        if not (MIN_DEPOSIT_USD <= amount_usd <= AUTO_MATCH_MAX_USD)
+        else "no_pending_shamcash_request"
     )
+    logger.info("ShamCash webhook logged unmatched: reason=%s amount=%.2f dedup_key=%s", reason, amount_usd, dedup_key)
+
     for admin_id in ADMIN_IDS:
         try:
             await bot.send_message(
@@ -1784,7 +1826,7 @@ async def shamcash_webhook_handler(request: web.Request) -> web.Response:
                 "📲 <b>إشعار شام كاش وصل عبر Webhook (بانتظار المطابقة)</b>\n"
                 f"• العنوان: <code>{escape(title or '-')}</code>\n"
                 f"• النص: <code>{escape(message or '-')}</code>\n"
-                f"• المبلغ المقدر: <b>{amount_usd:.2f}$</b> (سعر الصرف {rate:.0f}) | رقم العملية: <code>{escape(tx_id or '-')}</code>",
+                f"• المبلغ المقدر: <b>{amount_usd:.2f}$</b> | رقم العملية: <code>{escape(tx_id or '-')}</code>",
                 parse_mode="HTML",
                 link_preview_options=NO_PREVIEW,
             )
@@ -1832,6 +1874,7 @@ async def main():
 
 if __name__ == "__main__":
     asyncio.run(main())
+
 
 
 
