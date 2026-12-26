@@ -808,7 +808,7 @@ async def ask_buy_quantity(callback: types.CallbackQuery):
 @dp.message(F.text == "💳 شحن الرصيد وطرق الدفع")
 async def topup_menu(message: types.Message):
     rows = [
-        [InlineKeyboardButton(text="💳 شام كاش — تحقق تلقائي (إشعارات)", callback_data="pay_method:sham_cash")],
+        [InlineKeyboardButton(text="💳 شام كاش — تحقق تلقائي", callback_data="pay_method:sham_cash")],
         [InlineKeyboardButton(text="🪙 عملات رقمية USDT — تحقق تلقائي", callback_data="pay_method:usdt")],
         [InlineKeyboardButton(text="🟡 Binance Pay ID — تحقق يدوي (رقم عملية فقط)", callback_data="pay_method:binance_pay")],
     ]
@@ -911,8 +911,8 @@ async def ask_payment_proof(callback: types.CallbackQuery):
         msg = "🟡 <b>تحقق يدوي (Binance Pay):</b> أرسل الآن <b>رقم العملية فقط</b> كنص (ممنوع إرسال صور أو مرفقات)."
     else:
         msg = (
-            "💳 <b>تحقق تلقائي (شام كاش):</b> أرسل الآن <b>رقم العملية فقط</b> كنص ليتم مطابقته تلقائياً مع إشعار التطبيق "
-            "(وإذا تأخر يمر للمراجعة الاحتياطية)."
+            "💳 <b>تحقق تلقائي (شام كاش):</b> أرسل الآن <b>رقم العملية فقط</b> كنص "
+            "(ممنوع إرسال صور أو مرفقات)."
         )
     await callback.message.answer(msg, parse_mode="HTML", link_preview_options=NO_PREVIEW)
     await callback.answer()
@@ -1470,7 +1470,7 @@ async def handle_pending_proof_or_fallback(message: types.Message):
             pass
 
     await message.answer(
-        "✅ تم تسجيل رقم العملية للمطابقة التلقائية مع إشعار شام كاش (وسيتم إشعارك فور الاعتماد).",
+        "✅ تم تسجيل رقم العملية وسيتم التحقق منه واعتماد الرصيد تلقائياً.",
         parse_mode="HTML",
         link_preview_options=NO_PREVIEW,
     )
@@ -1617,6 +1617,7 @@ async def main():
 
 if __name__ == "__main__":
     asyncio.run(main())
+
 
 
 
