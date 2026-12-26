@@ -1676,16 +1676,19 @@ def extract_shamcash_fields(text: str, usd_rate: float = 145.0) -> tuple[float, 
     amount = 0.0
     m_usd = re.search(r"(\d+(?:\.\d+)?)\s*(?:\$|usd)", cleaned, re.I)
     m_syp = re.search(r"(\d+(?:\.\d+)?)\s*(?:syp|ليرة|ل\.س)", cleaned, re.I)
+    m_sham = re.search(r"(\d+(?:\.\d+)?)\s*(?:sham\s*cash|شام\s*كاش)", cleaned, re.I)
     if m_usd:
         amount = round(float(m_usd.group(1)), 2)
     elif m_syp:
         syp_val = float(m_syp.group(1))
         rate = usd_rate if usd_rate > 0 else 145.0
         amount = round(syp_val / rate, 2)
+    elif m_sham:
+        amount = round(float(m_sham.group(1)), 2)
     else:
-        m_num = re.search(r"(\d+(?:\.\d+)?)", cleaned)
-        if m_num:
-            amount = round(float(m_num.group(1)), 2)
+        m_amount_word = re.search(r"(?:بقيمة|مبلغ|amount)\s*[:#-]?\s*(\d+(?:\.\d+)?)", cleaned, re.I)
+        if m_amount_word:
+            amount = round(float(m_amount_word.group(1)), 2)
 
     m_tx = re.search(r"(?:ref|tx|id|عملية|رقم|txn)\s*[:#-]?\s*([A-Za-z0-9_-]{5,64})", text, re.I)
     tx_id = m_tx.group(1).strip() if m_tx else ""
@@ -1695,6 +1698,7 @@ def extract_shamcash_fields(text: str, usd_rate: float = 145.0) -> tuple[float, 
 async def shamcash_webhook_handler(request: web.Request) -> web.Response:
     secret = request.headers.get("X-Webhook-Secret", "").strip()
     if not SHAMCASH_WEBHOOK_SECRET or not hmac.compare_digest(secret, SHAMCASH_WEBHOOK_SECRET):
+        logger.warning("ShamCash webhook unauthorized (secret_configured=%s)", bool(SHAMCASH_WEBHOOK_SECRET))
         return web.json_response({"ok": False, "error": "unauthorized"}, status=401)
 
     try:
@@ -1855,7 +1859,10 @@ async def run_polling_forever():
     backoff = 3
     while True:
         try:
-            logger.info("Starting Telegram polling... VERIFY_MODE=MANUAL_BINANCE_SHAM_AUTO_USDT_WHEEL")
+            logger.info(
+                "Starting Telegram polling... VERIFY_MODE=MANUAL_BINANCE_SHAM_AUTO_USDT_WHEEL | secret_set=%s",
+                bool(SHAMCASH_WEBHOOK_SECRET),
+            )
             await dp.start_polling(bot, allowed_updates=dp.resolve_used_update_types())
             backoff = 3
         except asyncio.CancelledError:
@@ -1874,6 +1881,7 @@ async def main():
 
 if __name__ == "__main__":
     asyncio.run(main())
+
 
 
 
