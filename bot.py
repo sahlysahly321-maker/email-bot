@@ -133,20 +133,20 @@ CATEGORY_META = {
 }
 
 WHEEL_WEIGHTS = [
-    ("domain", 23),
-    ("new_normal", 22),
+    ("domain", 20),
+    ("outlook", 20),
     ("new_good", 20),
-    ("old", 10),
     ("aged_1w_1m", 15),
-    ("none", 10),
+    ("old", 10),
+    ("none", 15),
 ]
 
 WHEEL_LABELS = {
     "domain": "🌐 حساب دومين",
-    "new_normal": "🆕 إيميل جديد جودة عادية",
+    "outlook": "📨 إيميل أوتلوك (Outlook)",
     "new_good": "✨ إيميل جديد جودة ممتازة",
-    "old": "📁 إيميل قديم",
     "aged_1w_1m": "⏳ إيميل عمر (7-30 يوم)",
+    "old": "📁 إيميل قديم",
     "none": "😔 حظ أوفر",
 }
 
@@ -593,10 +593,10 @@ async def show_wheel_menu(message: types.Message):
         f"🏅 سوف تحصل على لفة مجانية على العجلة عبر كل عملية شحن بمبلغ {WHEEL_FREE_SPIN_STEP_USD:.0f}$.\n\n"
         "🏆 فرصة لربح نوع واحد من هذه الإيميلات أو الحسابات:\n"
         "• 🌐 حساب دومين\n"
-        "• 🆕 إيميل جديد جودة عادية\n"
+        "• 📨 إيميل أوتلوك (Outlook)\n"
         "• ✨ إيميل جديد جودة ممتازة\n"
-        "• 📁 إيميل قديم\n"
         "• ⏳ إيميل عمر (7-30 يوم)\n"
+        "• 📁 إيميل قديم\n"
         "• 😔 حظ أوفر\n\n"
         f"🎁 لفاتك المجانية: <b>{free_spins}</b>\n"
         f"📊 تقدم الشحن نحو لفة مجانية: <b>{progress:.2f}$ / {WHEEL_FREE_SPIN_STEP_USD:.0f}$</b>\n"
@@ -675,7 +675,7 @@ async def handle_wheel_spin(callback: types.CallbackQuery):
                             break
 
                 if chosen_idx is None:
-                    for fallback_cat in ("domain", "new_normal", "new_good", "old", "aged_1w_1m"):
+                    for fallback_cat in ("domain", "outlook", "new_good", "aged_1w_1m", "old"):
                         for idx, r in enumerate(stock_rows[1:], start=2):
                             if len(r) >= 4 and r[3].strip().lower() == "available":
                                 if classify_category(r[0]) == fallback_cat and r[2].strip():
@@ -1520,6 +1520,7 @@ async def main():
 
 if __name__ == "__main__":
     asyncio.run(main())
+
 
 
 
