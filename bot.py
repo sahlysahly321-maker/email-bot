@@ -168,17 +168,6 @@ USER_HEADERS = [
 ]
 
 ORDER_HEADERS = ["user_id", "item_name", "price", "email", "created_at"]
-USED_HEADERS = ["ref_key", "method", "user_id", "amount", "source_type", "created_at"]
-SHAMCASH_LOG_HEADERS = [
-    "created_at",
-    "dedup_key",
-    "title",
-    "message",
-    "amount_usd",
-    "tx_id",
-    "status",
-    "matched_user_id",
-]
 
 
 def now_damascus_str() -> str:
@@ -198,10 +187,6 @@ def get_or_create_ws(title: str, headers: list[str]):
         ws.update("A1:H1", [headers])
     elif title == "Orders" and values[0] != headers:
         ws.update("A1:E1", [headers])
-    elif title == "UsedPayments" and values[0] != headers:
-        ws.update("A1:F1", [headers])
-    elif title == "ShamCashLogs" and values[0] != headers:
-        ws.update("A1:H1", [headers])
     return ws
 
 
@@ -210,8 +195,7 @@ def init_sheets():
     stock_ws = get_or_create_ws("Stock", ["item_name", "price", "email", "status"])
     orders_ws = get_or_create_ws("Orders", ORDER_HEADERS)
     settings_ws = get_or_create_ws("Settings", ["key", "value"])
-    used_ws = get_or_create_ws("UsedPayments", USED_HEADERS)
-    shamcash_logs_ws = get_or_create_ws("ShamCashLogs", SHAMCASH_LOG_HEADERS)
+    used_ws = get_or_create_ws("UsedPayments", ["ref_key", "method", "user_id", "amount"])
     wheel_logs_ws = get_or_create_ws(
         "WheelLogs", ["user_id", "spin_type", "prize_key", "prize_label", "delivered_item", "created_at"]
     )
@@ -222,10 +206,10 @@ def init_sheets():
         if k not in existing_keys:
             settings_ws.append_row([k, v])
 
-    return users_ws, stock_ws, orders_ws, settings_ws, used_ws, shamcash_logs_ws, wheel_logs_ws, banned_ws
+    return users_ws, stock_ws, orders_ws, settings_ws, used_ws, wheel_logs_ws, banned_ws
 
 
-USERS_WS, STOCK_WS, ORDERS_WS, SETTINGS_WS, USED_WS, SHAMCASH_LOGS_WS, WHEEL_LOGS_WS, BANNED_WS = init_sheets()
+USERS_WS, STOCK_WS, ORDERS_WS, SETTINGS_WS, USED_WS, WHEEL_LOGS_WS, BANNED_WS = init_sheets()
 
 
 def load_banned_users():
@@ -277,58 +261,9 @@ async def is_payment_used(ref_key: str) -> bool:
     return any(r and r[0].strip().lower() == norm for r in rows)
 
 
-async def mark_payment_used(
-    ref_key: str,
-    method: str,
-    uid: int,
-    amount: float,
-    source_type: str = "unknown",
-):
-    now_str = now_damascus_str()
+async def mark_payment_used(ref_key: str, method: str, uid: int, amount: float):
     async with sheets_lock:
-        USED_WS.append_row([
-            ref_key.strip().lower(),
-            method,
-            str(uid),
-            f"{amount:.2f}",
-            source_type,
-            now_str,
-        ])
-
-
-async def append_shamcash_log(
-    dedup_key: str,
-    title: str,
-    message: str,
-    amount_usd: float,
-    tx_id: str,
-    status: str,
-    matched_user_id: int = 0,
-):
-    now_str = now_damascus_str()
-    async with sheets_lock:
-        SHAMCASH_LOGS_WS.append_row([
-            now_str,
-            dedup_key,
-            title,
-            message,
-            f"{amount_usd:.2f}",
-            tx_id,
-            status,
-            str(matched_user_id) if matched_user_id else "",
-        ])
-
-
-async def update_shamcash_log_status(dedup_key: str, status: str, matched_user_id: int):
-    async with sheets_lock:
-        rows = SHAMCASH_LOGS_WS.get_all_values()
-        for idx in range(len(rows) - 1, 0, -1):
-            row = rows[idx]
-            if len(row) >= 2 and row[1].strip() == dedup_key:
-                row_num = idx + 1
-                SHAMCASH_LOGS_WS.update_cell(row_num, 7, status)
-                SHAMCASH_LOGS_WS.update_cell(row_num, 8, str(matched_user_id))
-                break
+        USED_WS.append_row([ref_key.strip().lower(), method, str(uid), f"{amount:.2f}"])
 
 
 async def get_or_create_user(user: types.User, ref_by: str = "") -> dict:
@@ -481,13 +416,7 @@ async def apply_balance_with_referral(target_uid: str, amount: float) -> tuple[b
     return True, f"✅ تم شحن {amount:.2f}$ للحساب {target_uid}. الرصيد الجديد: {new_bal:.2f}${bonus_msg}{spin_msg}"
 
 
-async def settle_manual_payment(
-    method: str,
-    tx_id: str,
-    uid: int,
-    amount_usd: float,
-    source_type: str = "manual_admin",
-):
+async def settle_manual_payment(method: str, tx_id: str, uid: int, amount_usd: float):
     if amount_usd < MIN_DEPOSIT_USD:
         return False, f"المبلغ ({amount_usd:.2f}$) أقل من الحد الأدنى {MIN_DEPOSIT_USD:.2f}$."
 
@@ -495,7 +424,7 @@ async def settle_manual_payment(
     if await is_payment_used(ref_key):
         return False, "تم استخدام رقم العملية هذا مسبقاً."
 
-    await mark_payment_used(ref_key, method, uid, amount_usd, source_type=source_type)
+    await mark_payment_used(ref_key, method, uid, amount_usd)
     ok, msg = await apply_balance_with_referral(str(uid), amount_usd)
     method_label = "Binance Pay ID" if method == "binance_pay" else "شام كاش (ShamCash)"
 
@@ -515,7 +444,7 @@ async def settle_manual_payment(
             try:
                 await bot.send_message(
                     admin_id,
-                    f"✅ شحن ({method_label} | {source_type}): <code>{uid}</code> | {amount_usd:.2f}$ | <code>{escape(tx_id)}</code>",
+                    f"✅ شحن ({method_label}): <code>{uid}</code> | {amount_usd:.2f}$ | <code>{escape(tx_id)}</code>",
                     parse_mode="HTML",
                     link_preview_options=NO_PREVIEW,
                 )
@@ -1332,13 +1261,7 @@ async def handle_pending_proof_or_fallback(message: types.Message):
             return
 
         req["status"] = "approved"
-        ok, msg = await settle_manual_payment(
-            req["method"],
-            req["tx_id"],
-            req["user_id"],
-            amount,
-            source_type="manual_admin",
-        )
+        ok, msg = await settle_manual_payment(req["method"], req["tx_id"], req["user_id"], amount)
         if not ok:
             await message.answer(f"❌ {msg}")
         return
@@ -1471,7 +1394,7 @@ async def handle_pending_proof_or_fallback(message: types.Message):
             return
 
         pending_verifications.pop(uid, None)
-        await mark_payment_used(ref_key, "usdt", uid, amount, source_type="auto_usdt")
+        await mark_payment_used(ref_key, "usdt", uid, amount)
         applied, msg = await apply_balance_with_referral(str(uid), amount)
         if applied:
             await message.answer(
@@ -1534,16 +1457,7 @@ async def handle_pending_proof_or_fallback(message: types.Message):
                 matched_notif["status"] = "matched"
                 matched_notif["matched_user_id"] = uid
                 amount_usd = matched_notif["amount_usd"]
-                dedup_key = matched_notif.get("dedup_key", "")
-                ok, msg = await settle_manual_payment(
-                    "sham_cash",
-                    tx_id,
-                    uid,
-                    amount_usd,
-                    source_type="reverse_match",
-                )
-                if ok and dedup_key:
-                    await update_shamcash_log_status(dedup_key, "matched", uid)
+                ok, msg = await settle_manual_payment("sham_cash", tx_id, uid, amount_usd)
                 if not ok:
                     await message.answer(f"❌ {msg}", link_preview_options=NO_PREVIEW)
                 return
@@ -1679,34 +1593,12 @@ async def shamcash_webhook_handler(request: web.Request) -> web.Response:
             for admin_id, waiting_id in list(admin_waiting_amount.items()):
                 if waiting_id == matched_req_id:
                     admin_waiting_amount.pop(admin_id, None)
-            await mark_payment_used(
-                dedup_key,
-                "sham_cash_notif",
-                matched_req["user_id"],
-                amount_usd,
-                source_type="auto_shamcash",
-            )
-            await append_shamcash_log(
-                dedup_key=dedup_key,
-                title=title,
-                message=message,
-                amount_usd=amount_usd,
-                tx_id=tx_id,
-                status="matched",
-                matched_user_id=matched_req["user_id"],
-            )
-            ok, msg = await settle_manual_payment(
-                "sham_cash",
-                matched_req["tx_id"],
-                matched_req["user_id"],
-                amount_usd,
-                source_type="auto_shamcash",
-            )
+            await mark_payment_used(dedup_key, "sham_cash_auto", matched_req["user_id"], amount_usd)
+            ok, msg = await settle_manual_payment("sham_cash", matched_req["tx_id"], matched_req["user_id"], amount_usd)
             return web.json_response({"ok": ok, "status": "matched_and_credited", "message": msg}, status=200)
 
         recent_shamcash_notifications.append({
             "ts": now_ts,
-            "dedup_key": dedup_key,
             "amount_usd": amount_usd,
             "tx_id": tx_id,
             "status": "unmatched",
@@ -1714,16 +1606,7 @@ async def shamcash_webhook_handler(request: web.Request) -> web.Response:
             "message": message,
         })
 
-    await mark_payment_used(dedup_key, "sham_cash_notif", 0, amount_usd, source_type="webhook_log")
-    await append_shamcash_log(
-        dedup_key=dedup_key,
-        title=title,
-        message=message,
-        amount_usd=amount_usd,
-        tx_id=tx_id,
-        status="unmatched",
-        matched_user_id=0,
-    )
+    await mark_payment_used(dedup_key, "sham_cash_notif", 0, amount_usd)
     for admin_id in ADMIN_IDS:
         try:
             await bot.send_message(
@@ -1779,6 +1662,7 @@ async def main():
 
 if __name__ == "__main__":
     asyncio.run(main())
+
 
 
 
