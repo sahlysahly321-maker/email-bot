@@ -5,6 +5,7 @@ import logging
 import os
 import random
 import re
+import time
 import uuid
 from datetime import datetime
 from html import escape
@@ -43,6 +44,7 @@ MIN_DEPOSIT_USD = 0.25
 MAX_BULK_QTY = 100
 WHEEL_SPIN_COST_USD = 0.35
 WHEEL_FREE_SPIN_STEP_USD = 5.0
+SHAMCASH_MATCH_WINDOW_SEC = 600
 DAMASCUS_TZ = ZoneInfo("Asia/Damascus")
 NO_PREVIEW = LinkPreviewOptions(is_disabled=True)
 
@@ -62,9 +64,11 @@ spreadsheet = gc.open_by_key(SPREADSHEET_ID)
 
 sheets_lock = asyncio.Lock()
 wheel_lock = asyncio.Lock()
+shamcash_match_lock = asyncio.Lock()
 pending_verifications: dict[int, str] = {}
 pending_bulk_buy: dict[int, str] = {}
 pending_manual_requests: dict[str, dict] = {}
+recent_shamcash_notifications: list[dict] = []
 admin_waiting_amount: dict[int, str] = {}
 banned_users: set[int] = set()
 
@@ -447,6 +451,13 @@ async def settle_manual_payment(method: str, tx_id: str, uid: int, amount_usd: f
             except Exception:
                 pass
     return ok, msg
+
+
+def prune_old_shamcash_notifications(now_ts: float):
+    cutoff = now_ts - SHAMCASH_MATCH_WINDOW_SEC
+    recent_shamcash_notifications[:] = [
+        n for n in recent_shamcash_notifications if n["ts"] >= cutoff
+    ]
 
 
 async def safe_json_get(session: aiohttp.ClientSession, url: str, params: dict) -> dict | None:
@@ -1430,6 +1441,27 @@ async def handle_pending_proof_or_fallback(message: types.Message):
         return
 
     pending_verifications.pop(uid, None)
+
+    if method == "sham_cash":
+        async with shamcash_match_lock:
+            now_ts = time.time()
+            prune_old_shamcash_notifications(now_ts)
+            matched_notif = None
+            for notif in recent_shamcash_notifications:
+                if notif["status"] == "unmatched" and notif["amount_usd"] >= MIN_DEPOSIT_USD:
+                    if not notif["tx_id"] or notif["tx_id"].lower() == tx_id.lower():
+                        matched_notif = notif
+                        break
+
+            if matched_notif is not None:
+                matched_notif["status"] = "matched"
+                matched_notif["matched_user_id"] = uid
+                amount_usd = matched_notif["amount_usd"]
+                ok, msg = await settle_manual_payment("sham_cash", tx_id, uid, amount_usd)
+                if not ok:
+                    await message.answer(f"❌ {msg}", link_preview_options=NO_PREVIEW)
+                return
+
     req_id = uuid.uuid4().hex[:10]
     user_label = format_tg_user_label(message.from_user)
     method_label = "Binance Pay ID" if method == "binance_pay" else "شام كاش (ShamCash)"
@@ -1540,26 +1572,39 @@ async def shamcash_webhook_handler(request: web.Request) -> web.Response:
     if await is_payment_used(dedup_key):
         return web.json_response({"ok": True, "status": "duplicate"}, status=200)
 
-    matched_req_id = None
-    matched_req = None
-    for req_id, req in pending_manual_requests.items():
-        if req.get("status") == "pending" and req.get("method") == "sham_cash":
-            if tx_id and req.get("tx_id", "").lower() == tx_id.lower():
-                matched_req_id = req_id
-                matched_req = req
-                break
-            if matched_req is None:
-                matched_req_id = req_id
-                matched_req = req
+    async with shamcash_match_lock:
+        now_ts = time.time()
+        prune_old_shamcash_notifications(now_ts)
 
-    if matched_req and amount_usd >= MIN_DEPOSIT_USD:
-        matched_req["status"] = "approved"
-        for admin_id, waiting_id in list(admin_waiting_amount.items()):
-            if waiting_id == matched_req_id:
-                admin_waiting_amount.pop(admin_id, None)
-        await mark_payment_used(dedup_key, "sham_cash_auto", matched_req["user_id"], amount_usd)
-        ok, msg = await settle_manual_payment("sham_cash", matched_req["tx_id"], matched_req["user_id"], amount_usd)
-        return web.json_response({"ok": ok, "status": "matched_and_credited", "message": msg}, status=200)
+        matched_req_id = None
+        matched_req = None
+        for req_id, req in pending_manual_requests.items():
+            if req.get("status") == "pending" and req.get("method") == "sham_cash":
+                if tx_id and req.get("tx_id", "").lower() == tx_id.lower():
+                    matched_req_id = req_id
+                    matched_req = req
+                    break
+                if matched_req is None:
+                    matched_req_id = req_id
+                    matched_req = req
+
+        if matched_req and amount_usd >= MIN_DEPOSIT_USD:
+            matched_req["status"] = "approved"
+            for admin_id, waiting_id in list(admin_waiting_amount.items()):
+                if waiting_id == matched_req_id:
+                    admin_waiting_amount.pop(admin_id, None)
+            await mark_payment_used(dedup_key, "sham_cash_auto", matched_req["user_id"], amount_usd)
+            ok, msg = await settle_manual_payment("sham_cash", matched_req["tx_id"], matched_req["user_id"], amount_usd)
+            return web.json_response({"ok": ok, "status": "matched_and_credited", "message": msg}, status=200)
+
+        recent_shamcash_notifications.append({
+            "ts": now_ts,
+            "amount_usd": amount_usd,
+            "tx_id": tx_id,
+            "status": "unmatched",
+            "title": title,
+            "message": message,
+        })
 
     await mark_payment_used(dedup_key, "sham_cash_notif", 0, amount_usd)
     for admin_id in ADMIN_IDS:
@@ -1617,6 +1662,7 @@ async def main():
 
 if __name__ == "__main__":
     asyncio.run(main())
+
 
 
 
