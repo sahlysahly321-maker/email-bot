@@ -50,6 +50,7 @@ SHAMCASH_MATCH_WINDOW_SEC = 300        # 5 دقائق
 SHAMCASH_DUP_COOLDOWN_SEC = 30         # منع إغراق Sheets عند تكرار نفس الإشعار
 SHAMCASH_AMOUNT_TOLERANCE_USD = 0.05
 SETTINGS_TTL = 300                     # 5 دقائق كاش للإعدادات
+FORCE_SUB_CHANNEL = "VortexMailChannel"
 DAMASCUS_TZ = ZoneInfo("Asia/Damascus")
 NO_PREVIEW = LinkPreviewOptions(is_disabled=True)
 
@@ -298,6 +299,28 @@ def format_tg_user_label(user: types.User) -> str:
 def clear_settings_cache():
     _SETTINGS_CACHE["data"] = None
     _SETTINGS_CACHE["ts"] = 0.0
+
+
+async def is_user_subscribed_to_channel(user_id: int, channel_username: str) -> bool:
+    if user_id in ADMIN_IDS:
+        return True
+    channel = (channel_username or "").strip().lstrip("@") or FORCE_SUB_CHANNEL
+    try:
+        member = await bot.get_chat_member(chat_id=f"@{channel}", user_id=user_id)
+        return member.status in {"member", "administrator", "creator"}
+    except Exception as exc:
+        logger.warning("Force-subscribe check failed for user=%s channel=%s: %s", user_id, channel, exc)
+        return False
+
+
+def build_force_sub_keyboard(channel_username: str) -> InlineKeyboardMarkup:
+    channel = (channel_username or "").strip().lstrip("@") or FORCE_SUB_CHANNEL
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text="📢 الاشتراك في القناة العامة", url=f"https://t.me/{channel}")],
+            [InlineKeyboardButton(text="✅ تحققت من الاشتراك", callback_data="check_sub")],
+        ]
+    )
 
 
 async def get_settings() -> dict[str, str]:
@@ -750,6 +773,31 @@ def build_wheel_keyboard(free_spins: int, balance: float) -> InlineKeyboardMarku
     if not rows:
         rows.append([InlineKeyboardButton(text="💳 شحن الرصيد", callback_data="open_topup")])
     return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+@dp.callback_query(F.data == "check_sub")
+async def cb_check_sub(callback: types.CallbackQuery):
+    settings = await get_settings()
+    channel_user = settings.get("channel_username", FORCE_SUB_CHANNEL)
+    if await is_user_subscribed_to_channel(callback.from_user.id, channel_user):
+        await callback.answer("✅ تم تأكيد اشتراكك بنجاح!", show_alert=False)
+        try:
+            await callback.message.delete()
+        except Exception:
+            pass
+        user_data = await get_or_create_user(callback.from_user)
+        await callback.message.answer(
+            f"{escape(settings['welcome_text'])}\n\n"
+            f"💰 رصيدك الحالي: <b>{user_data['balance']:.2f}$</b>\n"
+            f"🎁 أرباح الإحالة: <b>{user_data['ref_balance']:.2f}$</b>\n"
+            f"🎡 لفات عجلة الحظ المجانية: <b>{user_data['free_spins']}</b>\n\n"
+            "اختر الخدمة من الأزرار أدناه:",
+            reply_markup=main_menu,
+            parse_mode="HTML",
+            link_preview_options=NO_PREVIEW,
+        )
+    else:
+        await callback.answer("❌ ما زلت غير مشترك في القناة.", show_alert=True)
 
 
 @dp.message(CommandStart())
@@ -1265,7 +1313,7 @@ async def support_info(message: types.Message):
     settings = await get_settings()
     support_raw = settings["support_username"].strip() or "@VortexMail_Support"
     support_user = support_raw.lstrip("@")
-    channel_user = settings["channel_username"].strip().lstrip("@") or "VortexMailChannel"
+    channel_user = settings["channel_username"].strip().lstrip("@") or FORCE_SUB_CHANNEL
 
     buttons = [
         [InlineKeyboardButton(text="💬 التواصل مع الدعم الفني", url=f"https://t.me/{support_user}")],
@@ -1806,6 +1854,39 @@ async def block_banned_updates(handler, event, data):
         elif isinstance(event, types.Update) and event.message:
             await event.message.answer("🚫 حسابك محظور من استخدام البوت.")
         return
+
+    if user and user.id not in ADMIN_IDS:
+        settings = await get_settings()
+        channel_user = (settings.get("channel_username") or FORCE_SUB_CHANNEL).strip().lstrip("@") or FORCE_SUB_CHANNEL
+        subscribed = await is_user_subscribed_to_channel(user.id, channel_user)
+        if not subscribed:
+            if isinstance(event, types.Update) and event.callback_query:
+                if event.callback_query.data == "check_sub":
+                    await event.callback_query.answer("❌ لم يتم رصد اشتراكك بعد، اشترك أولاً.", show_alert=True)
+                    return
+                await event.callback_query.answer("📢 يجب الاشتراك في القناة العامة أولاً.", show_alert=True)
+                try:
+                    await event.callback_query.message.answer(
+                        f"📢 <b>عذراً، لاستخدام البوت يجب الاشتراك في القناة العامة أولاً:</b>\n"
+                        f"<code>@{escape(channel_user)}</code>",
+                        reply_markup=build_force_sub_keyboard(channel_user),
+                        parse_mode="HTML",
+                        link_preview_options=NO_PREVIEW,
+                    )
+                except Exception:
+                    pass
+                return
+            if isinstance(event, types.Update) and event.message:
+                await event.message.answer(
+                    f"📢 <b>عذراً، لاستخدام البوت يجب الاشتراك في القناة العامة أولاً:</b>\n"
+                    f"<code>@{escape(channel_user)}</code>\n\n"
+                    "بعد الاشتراك اضغط <b>تحققت من الاشتراك</b>.",
+                    reply_markup=build_force_sub_keyboard(channel_user),
+                    parse_mode="HTML",
+                    link_preview_options=NO_PREVIEW,
+                )
+                return
+
     return await handler(event, data)
 
 
@@ -2041,6 +2122,7 @@ async def main():
 
 if __name__ == "__main__":
     asyncio.run(main())
+
 
 
 
