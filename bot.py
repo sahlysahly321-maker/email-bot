@@ -542,7 +542,11 @@ async def settle_manual_payment(
     if await is_payment_used(ref_key):
         return False, "تم استخدام رقم العملية هذا مسبقاً."
 
-    credited_key = f"sham_cash_credited:{dedup_key}" if dedup_key else ""
+    credited_key = (
+        dedup_key
+        if dedup_key.startswith("sham_cash_credited:")
+        else (f"sham_cash_credited:{dedup_key}" if dedup_key else "")
+    )
     if credited_key and await is_payment_used(credited_key):
         return False, "تم اعتماد إشعار الحوالة هذا مسبقاً."
 
@@ -581,7 +585,8 @@ async def settle_manual_payment(
 def prune_old_shamcash_notifications(now_ts: float):
     cutoff = now_ts - SHAMCASH_MATCH_WINDOW_SEC
     recent_shamcash_notifications[:] = [
-        n for n in recent_shamcash_notifications if n["ts"] >= cutoff
+        n for n in recent_shamcash_notifications
+        if n["ts"] >= cutoff and n.get("status") == "unmatched"
     ]
     expired_keys = [k for k, ts in shamcash_recent_dedup_ts.items() if now_ts - ts > 3600]
     for k in expired_keys:
@@ -600,6 +605,12 @@ def prune_old_manual_requests(now_ts: float):
 async def find_recent_unmatched_sheet_log(now_ts: float, expected_amount_usd: float | None = None) -> dict | None:
     async with sheets_lock:
         rows = SHAMCASH_LOGS_WS.get_all_values()
+        used_rows = USED_WS.get_all_values()[1:]
+    credited_keys = {
+        r[0].strip().lower()
+        for r in used_rows
+        if r and r[0].strip().lower().startswith("sham_cash_credited:")
+    }
     matches = []
     for idx in range(len(rows) - 1, 0, -1):
         row = rows[idx]
@@ -611,6 +622,8 @@ async def find_recent_unmatched_sheet_log(now_ts: float, expected_amount_usd: fl
         tx_id = row[5].strip()
         status = row[6].strip().lower()
         if status != "unmatched":
+            continue
+        if dedup_key and f"sham_cash_credited:{dedup_key.lower()}" in credited_keys:
             continue
         if amount_usd < MIN_DEPOSIT_USD or amount_usd > AUTO_MATCH_MAX_USD:
             continue
@@ -1593,6 +1606,9 @@ async def handle_pending_proof_or_fallback(message: types.Message):
                 if ok:
                     matched_notif["status"] = "matched"
                     matched_notif["matched_user_id"] = uid
+                    recent_shamcash_notifications[:] = [
+                        n for n in recent_shamcash_notifications if n is not matched_notif
+                    ]
                     if dedup_key:
                         await update_shamcash_log_status(dedup_key, "matched", uid)
                     logger.info("ShamCash reverse-matched user=%s amount=%.2f dedup_key=%s", uid, amount_usd, dedup_key)
@@ -2038,6 +2054,7 @@ async def main():
 
 if __name__ == "__main__":
     asyncio.run(main())
+
 
 
 
