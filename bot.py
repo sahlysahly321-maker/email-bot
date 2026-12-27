@@ -47,6 +47,7 @@ MAX_BULK_QTY = 100
 WHEEL_SPIN_COST_USD = 0.35
 WHEEL_FREE_SPIN_STEP_USD = 5.0
 SHAMCASH_MATCH_WINDOW_SEC = 300  # 5 دقائق
+SETTINGS_TTL = 300  # 5 دقائق كاش للإعدادات
 DAMASCUS_TZ = ZoneInfo("Asia/Damascus")
 NO_PREVIEW = LinkPreviewOptions(is_disabled=True)
 
@@ -73,6 +74,7 @@ pending_manual_requests: dict[str, dict] = {}
 recent_shamcash_notifications: list[dict] = []
 admin_waiting_amount: dict[int, str] = {}
 banned_users: set[int] = set()
+_SETTINGS_CACHE: dict[str, object] = {"data": None, "ts": 0.0}
 
 bot = Bot(token=API_TOKEN)
 dp = Dispatcher()
@@ -281,7 +283,17 @@ def format_tg_user_label(user: types.User) -> str:
     return escape(name or "مستخدم")
 
 
+def clear_settings_cache():
+    _SETTINGS_CACHE["data"] = None
+    _SETTINGS_CACHE["ts"] = 0.0
+
+
 async def get_settings() -> dict[str, str]:
+    now = time.monotonic()
+    cached = _SETTINGS_CACHE["data"]
+    if isinstance(cached, dict) and (now - float(_SETTINGS_CACHE["ts"])) < SETTINGS_TTL:
+        return dict(cached)
+
     async with sheets_lock:
         rows = SETTINGS_WS.get_all_values()[1:]
     data = dict(DEFAULT_SETTINGS)
@@ -290,6 +302,8 @@ async def get_settings() -> dict[str, str]:
             key = r[0].strip()
             if key in DEFAULT_SETTINGS:
                 data[key] = r[1].strip()
+    _SETTINGS_CACHE["data"] = dict(data)
+    _SETTINGS_CACHE["ts"] = now
     return data
 
 
@@ -427,16 +441,11 @@ def classify_category(item_name: str) -> str:
 async def apply_balance_with_referral(target_uid: str, amount: float) -> tuple[bool, str]:
     ref_notify_uid: int | None = None
     ref_bonus = 0.0
-    ref_pct = 5.0
+    settings = await get_settings()
+    ref_pct = parse_price(settings.get("ref_percent", "5"))
     earned_spins = 0
 
     async with sheets_lock:
-        settings_rows = SETTINGS_WS.get_all_values()[1:]
-        for r in settings_rows:
-            if len(r) >= 2 and r[0].strip() == "ref_percent":
-                ref_pct = parse_price(r[1])
-                break
-
         rows = USERS_WS.get_all_values()
         target_row_idx = None
         target_bal = 0.0
@@ -1881,6 +1890,7 @@ async def main():
 
 if __name__ == "__main__":
     asyncio.run(main())
+
 
 
 
