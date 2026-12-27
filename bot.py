@@ -547,8 +547,6 @@ async def settle_manual_payment(
         if dedup_key.startswith("sham_cash_credited:")
         else (f"sham_cash_credited:{dedup_key}" if dedup_key else "")
     )
-    if credited_key and await is_payment_used(credited_key):
-        return False, "تم اعتماد إشعار الحوالة هذا مسبقاً."
 
     await mark_payment_used(ref_key, method, uid, amount_usd, source_type=source_type)
     if credited_key:
@@ -605,12 +603,6 @@ def prune_old_manual_requests(now_ts: float):
 async def find_recent_unmatched_sheet_log(now_ts: float, expected_amount_usd: float | None = None) -> dict | None:
     async with sheets_lock:
         rows = SHAMCASH_LOGS_WS.get_all_values()
-        used_rows = USED_WS.get_all_values()[1:]
-    credited_keys = {
-        r[0].strip().lower()
-        for r in used_rows
-        if r and r[0].strip().lower().startswith("sham_cash_credited:")
-    }
     matches = []
     for idx in range(len(rows) - 1, 0, -1):
         row = rows[idx]
@@ -622,8 +614,6 @@ async def find_recent_unmatched_sheet_log(now_ts: float, expected_amount_usd: fl
         tx_id = row[5].strip()
         status = row[6].strip().lower()
         if status != "unmatched":
-            continue
-        if dedup_key and f"sham_cash_credited:{dedup_key.lower()}" in credited_keys:
             continue
         if amount_usd < MIN_DEPOSIT_USD or amount_usd > AUTO_MATCH_MAX_USD:
             continue
@@ -1895,7 +1885,7 @@ async def shamcash_webhook_handler(request: web.Request) -> web.Response:
         matched_req = None
         ambiguous_match = False
 
-        if not already_credited and MIN_DEPOSIT_USD <= amount_usd <= AUTO_MATCH_MAX_USD:
+        if MIN_DEPOSIT_USD <= amount_usd <= AUTO_MATCH_MAX_USD:
             exact_tx_matches = [
                 (req_id, req) for req_id, req in pending_manual_requests.items()
                 if req.get("status") == "pending"
@@ -1967,7 +1957,7 @@ async def shamcash_webhook_handler(request: web.Request) -> web.Response:
             "message": message,
         })
 
-    log_status = "already_credited" if already_credited else "unmatched"
+    log_status = "repeat_unmatched" if already_credited else "unmatched"
     try:
         await append_shamcash_log(
             dedup_key=dedup_key,
@@ -1982,16 +1972,12 @@ async def shamcash_webhook_handler(request: web.Request) -> web.Response:
         logger.exception("ShamCash sheet write failed (%s): %s", log_status, exc)
 
     reason = (
-        "already_credited"
-        if already_credited
+        "ambiguous_amount_match"
+        if ambiguous_match
         else (
-            "ambiguous_amount_match"
-            if ambiguous_match
-            else (
-                "amount_out_of_range"
-                if not (MIN_DEPOSIT_USD <= amount_usd <= AUTO_MATCH_MAX_USD)
-                else "no_pending_shamcash_request"
-            )
+            "amount_out_of_range"
+            if not (MIN_DEPOSIT_USD <= amount_usd <= AUTO_MATCH_MAX_USD)
+            else ("repeat_amount_notification" if already_credited else "no_pending_shamcash_request")
         )
     )
     logger.info("ShamCash webhook logged %s: reason=%s amount=%.2f dedup_key=%s", log_status, reason, amount_usd, dedup_key)
@@ -2055,6 +2041,7 @@ async def main():
 
 if __name__ == "__main__":
     asyncio.run(main())
+
 
 
 
