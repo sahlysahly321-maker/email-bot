@@ -542,12 +542,13 @@ async def settle_manual_payment(
     if await is_payment_used(ref_key):
         return False, "تم استخدام رقم العملية هذا مسبقاً."
 
-    if dedup_key and await is_payment_used(dedup_key):
+    credited_key = f"sham_cash_credited:{dedup_key}" if dedup_key else ""
+    if credited_key and await is_payment_used(credited_key):
         return False, "تم اعتماد إشعار الحوالة هذا مسبقاً."
 
     await mark_payment_used(ref_key, method, uid, amount_usd, source_type=source_type)
-    if dedup_key:
-        await mark_payment_used(dedup_key, "sham_cash_credited", uid, amount_usd, source_type=source_type)
+    if credited_key:
+        await mark_payment_used(credited_key, "sham_cash_credited", uid, amount_usd, source_type=source_type)
 
     ok, msg = await apply_balance_with_referral(str(uid), amount_usd)
     method_label = "Binance Pay ID" if method == "binance_pay" else "شام كاش (ShamCash)"
@@ -1870,16 +1871,14 @@ async def shamcash_webhook_handler(request: web.Request) -> web.Response:
         message,
     )
 
-    if await is_payment_used(dedup_key):
-        logger.info("ShamCash webhook duplicate ignored: dedup_key=%s", dedup_key)
-        return web.json_response({"ok": True, "status": "duplicate"}, status=200)
+    already_credited = await is_payment_used(f"sham_cash_credited:{dedup_key}")
 
     async with shamcash_match_lock:
         matched_req_id = None
         matched_req = None
         ambiguous_match = False
 
-        if MIN_DEPOSIT_USD <= amount_usd <= AUTO_MATCH_MAX_USD:
+        if not already_credited and MIN_DEPOSIT_USD <= amount_usd <= AUTO_MATCH_MAX_USD:
             exact_tx_matches = [
                 (req_id, req) for req_id, req in pending_manual_requests.items()
                 if req.get("status") == "pending"
@@ -1951,7 +1950,7 @@ async def shamcash_webhook_handler(request: web.Request) -> web.Response:
             "message": message,
         })
 
-    await mark_payment_used(dedup_key, "sham_cash_notif", 0, amount_usd, source_type="webhook_log")
+    log_status = "already_credited" if already_credited else "unmatched"
     try:
         await append_shamcash_log(
             dedup_key=dedup_key,
@@ -1959,28 +1958,32 @@ async def shamcash_webhook_handler(request: web.Request) -> web.Response:
             message=message,
             amount_usd=amount_usd,
             tx_id=tx_id,
-            status="unmatched",
+            status=log_status,
             matched_user_id=0,
         )
     except Exception as exc:
-        logger.exception("ShamCash sheet write failed (unmatched): %s", exc)
+        logger.exception("ShamCash sheet write failed (%s): %s", log_status, exc)
 
     reason = (
-        "ambiguous_amount_match"
-        if ambiguous_match
+        "already_credited"
+        if already_credited
         else (
-            "amount_out_of_range"
-            if not (MIN_DEPOSIT_USD <= amount_usd <= AUTO_MATCH_MAX_USD)
-            else "no_pending_shamcash_request"
+            "ambiguous_amount_match"
+            if ambiguous_match
+            else (
+                "amount_out_of_range"
+                if not (MIN_DEPOSIT_USD <= amount_usd <= AUTO_MATCH_MAX_USD)
+                else "no_pending_shamcash_request"
+            )
         )
     )
-    logger.info("ShamCash webhook logged unmatched: reason=%s amount=%.2f dedup_key=%s", reason, amount_usd, dedup_key)
+    logger.info("ShamCash webhook logged %s: reason=%s amount=%.2f dedup_key=%s", log_status, reason, amount_usd, dedup_key)
 
     for admin_id in ADMIN_IDS:
         try:
             await bot.send_message(
                 admin_id,
-                "📲 <b>إشعار شام كاش وصل عبر Webhook (بانتظار المطابقة)</b>\n"
+                "📲 <b>إشعار شام كاش وصل عبر Webhook</b>\n"
                 f"• السبب: <code>{escape(reason)}</code>\n"
                 f"• العنوان: <code>{escape(title or '-')}</code>\n"
                 f"• النص: <code>{escape(message or '-')}</code>\n"
@@ -2035,6 +2038,7 @@ async def main():
 
 if __name__ == "__main__":
     asyncio.run(main())
+
 
 
 
