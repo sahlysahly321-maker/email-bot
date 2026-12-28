@@ -50,7 +50,7 @@ SHAMCASH_MATCH_WINDOW_SEC = 300        # 5 دقائق
 SHAMCASH_DUP_COOLDOWN_SEC = 30         # منع إغراق Sheets عند تكرار نفس الإشعار
 SHAMCASH_AMOUNT_TOLERANCE_USD = 0.05
 SETTINGS_TTL = 300                     # 5 دقائق كاش للإعدادات
-FORCE_SUB_CHANNEL = "VortexMailChannel"
+FORCE_SUB_CHANNEL = "VortexMail_Channel"
 DAMASCUS_TZ = ZoneInfo("Asia/Damascus")
 NO_PREVIEW = LinkPreviewOptions(is_disabled=True)
 
@@ -99,7 +99,7 @@ main_menu = ReplyKeyboardMarkup(
 
 DEFAULT_SETTINGS = {
     "support_username": "@VortexMail_Support",
-    "channel_username": "VortexMailChannel",
+    "channel_username": "VortexMail_Channel",
     "sham_cash_address": "18a4c2941387daeaf0256639ffc705e8",
     "usdt_network": "BEP20",
     "usdt_address": "0xd22ccb682b5a8f1dbf6152882673b0130620cb11",
@@ -109,7 +109,7 @@ DEFAULT_SETTINGS = {
     "aged_1w_1m_price": "0.75",
     "old_email_price": "0.60",
     "new_good_price": "0.45",
-    "new_normal_price": "0.20",
+    "new_normal_price": "0.18",
     "domain_price": "0.12",
     "outlook_price": "0.12",
     "welcome_text": "أهلاً بك في متجر Vortex Mail! ⚡📧",
@@ -135,6 +135,10 @@ CATEGORY_META = {
         "title": "🆕 إيميلات جديدة جودة عادية",
         "price_key": "new_normal_price",
         "warranty": "كفالة 12 ساعة من تاريخ الشراء.",
+        "checkout_note": (
+            "⚠️ ملاحظة: السعر منخفض، كفالة تسجيل دخول فقط.\n"
+            "📦 لطلب كمية كبيرة يرجى التواصل مع الدعم."
+        ),
     },
     "domain": {
         "title": "🌐 حسابات دومين",
@@ -1078,11 +1082,13 @@ async def show_category_items(callback: types.CallbackQuery):
             if classify_category(r[0]) == cat:
                 available_count += 1
 
+    extra_note = f"\n\n{escape(meta['checkout_note'])}" if meta.get("checkout_note") else ""
     text = (
         f"<b>{escape(meta['title'])}</b>\n"
         f"💵 السعر للوحدة: <b>{default_price:.2f}$</b>\n"
         f"📦 المتوفر حالياً: <b>{available_count}</b>\n"
         f"🛡 {escape(meta['warranty'])}"
+        f"{extra_note}"
     )
 
     if available_count == 0:
@@ -1104,10 +1110,12 @@ async def ask_buy_quantity(callback: types.CallbackQuery):
     cat = callback.data.split(":", 1)[1]
     meta = CATEGORY_META.get(cat, CATEGORY_META["new_normal"])
     pending_bulk_buy[callback.from_user.id] = cat
+    extra_note = f"\n\n{escape(meta['checkout_note'])}" if meta.get("checkout_note") else ""
     await callback.message.answer(
         f"🔢 أرسل الآن <b>الكمية</b> المطلوبة من فئة <b>{escape(meta['title'])}</b>\n"
         f"• مثال: <code>5</code> (الحد الأقصى للطلب الواحد: {MAX_BULK_QTY})\n"
-        "• للإلغاء أرسل <code>/cancel</code>",
+        "• للإلغاء أرسل <code>/cancel</code>"
+        f"{extra_note}",
         parse_mode="HTML",
     )
     await callback.answer()
@@ -1718,6 +1726,7 @@ async def handle_pending_proof_or_fallback(message: types.Message):
                 delivered_emails.append(email_val)
 
         emails_text = "\n".join(f"{i}. <code>{escape(e)}</code>" for i, e in enumerate(delivered_emails, start=1))
+        extra_note = f"\n\n{escape(meta['checkout_note'])}" if meta.get("checkout_note") else ""
         await message.answer(
             "✅ <b>تم الشراء بنجاح!</b>\n\n"
             f"📦 الفئة: {escape(meta['title'])}\n"
@@ -1725,7 +1734,8 @@ async def handle_pending_proof_or_fallback(message: types.Message):
             f"💵 الإجمالي المخصوم: <b>{total_price:.2f}$</b>\n"
             f"💰 رصيدك المتبقي: <b>{new_balance:.2f}$</b>\n\n"
             f"✉️ <b>الإيميلات:</b>\n{emails_text}\n\n"
-            f"🛡 {escape(meta['warranty'])}",
+            f"🛡 {escape(meta['warranty'])}"
+            f"{extra_note}",
             parse_mode="HTML",
         )
         return
@@ -2261,6 +2271,7 @@ async def main():
 
 if __name__ == "__main__":
     asyncio.run(main())
+
 
 
 
