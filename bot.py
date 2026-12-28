@@ -107,7 +107,7 @@ DEFAULT_SETTINGS = {
     "payment_methods": "بعد التحويل، اضغط على تحقق من الدفع وأرسل رقم العملية فقط.",
     "ref_percent": "5",
     "aged_1w_1m_price": "0.75",
-    "old_email_price": "0.60",
+    "old_email_price": "1.00",
     "new_good_price": "0.45",
     "new_normal_price": "0.18",
     "domain_price": "0.12",
@@ -153,12 +153,12 @@ CATEGORY_META = {
 }
 
 WHEEL_WEIGHTS = [
-    ("domain", 23),
-    ("new_normal", 22),
+    ("domain", 22),
+    ("new_normal", 23),
     ("new_good", 20),
-    ("old", 10),
     ("aged_1w_1m", 15),
-    ("none", 10),
+    ("old", 5),
+    ("none", 15),
 ]
 
 WHEEL_LABELS = {
@@ -2271,6 +2271,7 @@ async def main():
 
 if __name__ == "__main__":
     asyncio.run(main())
+
 
 
 
