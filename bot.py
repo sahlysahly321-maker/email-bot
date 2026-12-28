@@ -134,7 +134,6 @@ CATEGORY_META = {
     "new_normal": {
         "title": "🆕 إيميلات جديدة جودة عادية",
         "price_key": "new_normal_price",
-        "warranty": "كفالة 12 ساعة من تاريخ الشراء.",
         "checkout_note": (
             "⚠️ ملاحظة: السعر منخفض، كفالة تسجيل دخول فقط.\n"
             "📦 لطلب كمية كبيرة يرجى التواصل مع الدعم."
@@ -1082,12 +1081,13 @@ async def show_category_items(callback: types.CallbackQuery):
             if classify_category(r[0]) == cat:
                 available_count += 1
 
+    warranty_line = f"\n🛡 {escape(meta['warranty'])}" if meta.get("warranty") else ""
     extra_note = f"\n\n{escape(meta['checkout_note'])}" if meta.get("checkout_note") else ""
     text = (
         f"<b>{escape(meta['title'])}</b>\n"
         f"💵 السعر للوحدة: <b>{default_price:.2f}$</b>\n"
-        f"📦 المتوفر حالياً: <b>{available_count}</b>\n"
-        f"🛡 {escape(meta['warranty'])}"
+        f"📦 المتوفر حالياً: <b>{available_count}</b>"
+        f"{warranty_line}"
         f"{extra_note}"
     )
 
@@ -1726,6 +1726,7 @@ async def handle_pending_proof_or_fallback(message: types.Message):
                 delivered_emails.append(email_val)
 
         emails_text = "\n".join(f"{i}. <code>{escape(e)}</code>" for i, e in enumerate(delivered_emails, start=1))
+        warranty_line = f"\n\n🛡 {escape(meta['warranty'])}" if meta.get("warranty") else ""
         extra_note = f"\n\n{escape(meta['checkout_note'])}" if meta.get("checkout_note") else ""
         await message.answer(
             "✅ <b>تم الشراء بنجاح!</b>\n\n"
@@ -1733,8 +1734,8 @@ async def handle_pending_proof_or_fallback(message: types.Message):
             f"🔢 الكمية: <b>{qty}</b>\n"
             f"💵 الإجمالي المخصوم: <b>{total_price:.2f}$</b>\n"
             f"💰 رصيدك المتبقي: <b>{new_balance:.2f}$</b>\n\n"
-            f"✉️ <b>الإيميلات:</b>\n{emails_text}\n\n"
-            f"🛡 {escape(meta['warranty'])}"
+            f"✉️ <b>الإيميلات:</b>\n{emails_text}"
+            f"{warranty_line}"
             f"{extra_note}",
             parse_mode="HTML",
         )
@@ -2271,6 +2272,7 @@ async def main():
 
 if __name__ == "__main__":
     asyncio.run(main())
+
 
 
 
