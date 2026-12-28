@@ -74,6 +74,7 @@ shamcash_match_lock = asyncio.Lock()
 pending_verifications: dict[int, str] = {}
 pending_shamcash_tx: dict[int, str] = {}
 pending_bulk_buy: dict[int, str] = {}
+pending_coupon_users: set[int] = set()
 pending_manual_requests: dict[str, dict] = {}
 recent_shamcash_notifications: list[dict] = []
 shamcash_recent_dedup_ts: dict[str, float] = {}
@@ -88,7 +89,7 @@ main_menu = ReplyKeyboardMarkup(
     keyboard=[
         [KeyboardButton(text="📧 قائمة الإيميلات والمخزن")],
         [KeyboardButton(text="🎡 عجلة الحظ")],
-        [KeyboardButton(text="💳 شحن الرصيد وطرق الدفع")],
+        [KeyboardButton(text="💳 شحن رصيد")],
         [KeyboardButton(text="👤 حسابي")],
         [KeyboardButton(text="🎁 نظام الإحالة والمكافآت")],
         [KeyboardButton(text="🛠 الدعم الفني")],
@@ -121,9 +122,9 @@ CATEGORY_META = {
         "warranty": "إيميلات بعمر تقريبي من أسبوع إلى شهر — كفالة يومين من تاريخ الشراء.",
     },
     "old": {
-        "title": "📁 إيميلات قديمة",
+        "title": "📁 إيميلات قديمة (1–7 سنوات)",
         "price_key": "old_email_price",
-        "warranty": "يرجى تسجيل الإيميلات أول مرة على إنترنت (بيانات) سوري — كفالة لمدة 3 أيام من تاريخ الشراء.",
+        "warranty": "حسابات بعمر 1 إلى 7 سنوات — يرجى تسجيلها أول مرة على إنترنت (بيانات) سوري، كفالة لمدة 3 أيام من تاريخ الشراء.",
     },
     "new_good": {
         "title": "✨ إيميلات جديدة جودة ممتازة",
@@ -178,6 +179,7 @@ USER_HEADERS = [
 
 ORDER_HEADERS = ["user_id", "item_name", "price", "email", "created_at"]
 USED_HEADERS = ["ref_key", "method", "user_id", "amount", "source_type", "created_at"]
+COUPON_HEADERS = ["code", "amount_usd", "max_uses", "used_count", "active"]
 SHAMCASH_LOG_HEADERS = [
     "created_at",
     "dedup_key",
@@ -230,6 +232,8 @@ def get_or_create_ws(title: str, headers: list[str]):
         ws.update("A1:E1", [headers])
     elif title == "UsedPayments" and values[0] != headers:
         ws.update("A1:F1", [headers])
+    elif title == "Coupons" and values[0] != headers:
+        ws.update("A1:E1", [headers])
     elif title == "ShamCashLogs" and values[0] != headers:
         ws.update("A1:H1", [headers])
     return ws
@@ -241,6 +245,7 @@ def init_sheets():
     orders_ws = get_or_create_ws("Orders", ORDER_HEADERS)
     settings_ws = get_or_create_ws("Settings", ["key", "value"])
     used_ws = get_or_create_ws("UsedPayments", USED_HEADERS)
+    coupons_ws = get_or_create_ws("Coupons", COUPON_HEADERS)
     shamcash_logs_ws = get_or_create_ws("ShamCashLogs", SHAMCASH_LOG_HEADERS)
     wheel_logs_ws = get_or_create_ws(
         "WheelLogs", ["user_id", "spin_type", "prize_key", "prize_label", "delivered_item", "created_at"]
@@ -252,10 +257,30 @@ def init_sheets():
         if k not in existing_keys:
             settings_ws.append_row([k, v])
 
-    return users_ws, stock_ws, orders_ws, settings_ws, used_ws, shamcash_logs_ws, wheel_logs_ws, banned_ws
+    return (
+        users_ws,
+        stock_ws,
+        orders_ws,
+        settings_ws,
+        used_ws,
+        coupons_ws,
+        shamcash_logs_ws,
+        wheel_logs_ws,
+        banned_ws,
+    )
 
 
-USERS_WS, STOCK_WS, ORDERS_WS, SETTINGS_WS, USED_WS, SHAMCASH_LOGS_WS, WHEEL_LOGS_WS, BANNED_WS = init_sheets()
+(
+    USERS_WS,
+    STOCK_WS,
+    ORDERS_WS,
+    SETTINGS_WS,
+    USED_WS,
+    COUPONS_WS,
+    SHAMCASH_LOGS_WS,
+    WHEEL_LOGS_WS,
+    BANNED_WS,
+) = init_sheets()
 
 
 def load_banned_users():
@@ -319,6 +344,16 @@ def build_force_sub_keyboard(channel_username: str) -> InlineKeyboardMarkup:
         inline_keyboard=[
             [InlineKeyboardButton(text="📢 الاشتراك في القناة العامة", url=f"https://t.me/{channel}")],
             [InlineKeyboardButton(text="✅ تحققت من الاشتراك", callback_data="check_sub")],
+        ]
+    )
+
+
+def build_topup_hub_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text="➕ شحن الرصيد", callback_data="open_topup")],
+            [InlineKeyboardButton(text="📜 سجل الإيداعات", callback_data="deposit_history")],
+            [InlineKeyboardButton(text="🎟 استخدام كوبون", callback_data="use_coupon")],
         ]
     )
 
@@ -849,6 +884,44 @@ async def cb_open_topup(callback: types.CallbackQuery):
     await topup_menu(callback.message)
 
 
+@dp.callback_query(F.data == "use_coupon")
+async def cb_use_coupon(callback: types.CallbackQuery):
+    pending_coupon_users.add(callback.from_user.id)
+    await callback.answer()
+    await callback.message.answer(
+        "🎟 أرسل الآن <b>كود الكوبون</b> لإضافة قيمته إلى رصيدك (أو أرسل <code>/cancel</code> للإلغاء).",
+        parse_mode="HTML",
+    )
+
+
+@dp.callback_query(F.data == "deposit_history")
+async def cb_deposit_history(callback: types.CallbackQuery):
+    uid_str = str(callback.from_user.id)
+    async with sheets_lock:
+        rows = USED_WS.get_all_values()[1:]
+
+    user_deposits = [
+        r for r in rows
+        if len(r) >= 6 and r[2].strip() == uid_str and r[1].strip() != "sham_cash_credited"
+    ][-10:]
+
+    await callback.answer()
+    if not user_deposits:
+        await callback.message.answer("📜 لا توجد إيداعات مسجلة لحسابك حتى الآن.")
+        return
+
+    lines = []
+    for i, r in enumerate(reversed(user_deposits), start=1):
+        method, amount, created_at = r[1].strip(), r[3].strip(), r[5].strip()
+        lines.append(f"{i}. <b>{escape(amount)}$</b> — <code>{escape(method)}</code> ({escape(created_at)})")
+
+    await callback.message.answer(
+        "📜 <b>سجل الإيداعات (آخر 10 عمليات):</b>\n\n" + "\n".join(lines),
+        parse_mode="HTML",
+        link_preview_options=NO_PREVIEW,
+    )
+
+
 @dp.callback_query(F.data.startswith("wheel_spin:"))
 async def handle_wheel_spin(callback: types.CallbackQuery):
     mode = callback.data.split(":", 1)[1]
@@ -979,7 +1052,7 @@ async def show_categories(message: types.Message):
     keyboard = InlineKeyboardMarkup(
         inline_keyboard=[
             [InlineKeyboardButton(text=f"⏳ إيميلات عمر 7-30 يوم ({counts['aged_1w_1m']}) — {p_aged:.2f}$", callback_data="cat:aged_1w_1m")],
-            [InlineKeyboardButton(text=f"📁 إيميلات قديمة ({counts['old']}) — {p_old:.2f}$", callback_data="cat:old")],
+            [InlineKeyboardButton(text=f"📁 إيميلات قديمة (1–7 سنوات) ({counts['old']}) — {p_old:.2f}$", callback_data="cat:old")],
             [InlineKeyboardButton(text=f"✨ إيميلات جديدة ممتازة ({counts['new_good']}) — {p_good:.2f}$", callback_data="cat:new_good")],
             [InlineKeyboardButton(text=f"🆕 إيميلات جديدة عادية ({counts['new_normal']}) — {p_norm:.2f}$", callback_data="cat:new_normal")],
             [InlineKeyboardButton(text=f"🌐 حسابات دومين ({counts['domain']}) — {p_dom:.2f}$", callback_data="cat:domain")],
@@ -1040,7 +1113,18 @@ async def ask_buy_quantity(callback: types.CallbackQuery):
     await callback.answer()
 
 
-@dp.message(F.text == "💳 شحن الرصيد وطرق الدفع")
+@dp.message(F.text == "💳 شحن رصيد")
+async def topup_hub_menu(message: types.Message):
+    user_data = await get_or_create_user(message.from_user)
+    text = (
+        "💳 <b>شحن رصيد</b>\n\n"
+        f"💰 رصيدك الحالي: <b>{user_data['balance']:.2f}$</b>\n"
+        f"💵 الحد الأدنى للإيداع: <b>{MIN_DEPOSIT_USD:.2f}$</b>\n\n"
+        "اختر من الخيارات التالية:"
+    )
+    await message.answer(text, reply_markup=build_topup_hub_keyboard(), parse_mode="HTML")
+
+
 async def topup_menu(message: types.Message):
     rows = [
         [InlineKeyboardButton(text="💳 شام كاش — تحقق تلقائي", callback_data="pay_method:sham_cash")],
@@ -1226,6 +1310,9 @@ async def cmd_cancel(message: types.Message):
     if pending_verifications.pop(message.from_user.id, None):
         cancelled = True
     if pending_shamcash_tx.pop(message.from_user.id, None):
+        cancelled = True
+    if message.from_user.id in pending_coupon_users:
+        pending_coupon_users.discard(message.from_user.id)
         cancelled = True
     if cancelled:
         await message.answer("✅ تم إلغاء العملية.")
@@ -1469,6 +1556,58 @@ async def cmd_broadcast(message: types.Message):
 async def handle_pending_proof_or_fallback(message: types.Message):
     uid = message.from_user.id
     text_body = (message.caption or message.text or "").strip()
+
+    if uid in pending_coupon_users:
+        code_norm = text_body.strip().upper()
+        if not code_norm:
+            await message.answer("❌ أرسل كود كوبون صحيح أو <code>/cancel</code>.", parse_mode="HTML")
+            return
+
+        async with sheets_lock:
+            rows = COUPONS_WS.get_all_values()
+            target_row = None
+            amount_usd = 0.0
+            max_uses = 0
+            used_count = 0
+            active = False
+
+            for idx, r in enumerate(rows[1:], start=2):
+                if r and r[0].strip().upper() == code_norm:
+                    target_row = idx
+                    amount_usd = parse_price(r[1]) if len(r) > 1 else 0.0
+                    max_uses = parse_int(r[2]) if len(r) > 2 else 1
+                    used_count = parse_int(r[3]) if len(r) > 3 else 0
+                    active_raw = (r[4].strip().lower() if len(r) > 4 else "true")
+                    active = active_raw in {"1", "true", "yes", "active", "نعم"}
+                    break
+
+            if target_row is None or not active or amount_usd <= 0:
+                await message.answer("❌ الكوبون غير صالح أو منتهي.")
+                return
+
+            if max_uses > 0 and used_count >= max_uses:
+                await message.answer("❌ تم استنفاد الحد الأقصى لاستخدام هذا الكوبون.")
+                return
+
+            used_rows = USED_WS.get_all_values()[1:]
+            coupon_ref = f"coupon:{code_norm.lower()}:{uid}"
+            if any(r and r[0].strip().lower() == coupon_ref for r in used_rows):
+                await message.answer("❌ لقد استخدمت هذا الكوبون مسبقاً.")
+                return
+
+            COUPONS_WS.update_cell(target_row, 4, str(used_count + 1))
+
+        pending_coupon_users.discard(uid)
+        await mark_payment_used(coupon_ref, "coupon", uid, amount_usd, source_type="coupon")
+        ok, msg = await apply_balance_with_referral(str(uid), amount_usd)
+        if ok:
+            await message.answer(
+                f"🎉 تم تفعيل الكوبون <code>{escape(code_norm)}</code> وإضافة <b>{amount_usd:.2f}$</b> إلى رصيدك!",
+                parse_mode="HTML",
+            )
+        else:
+            await message.answer(f"❌ {msg}")
+        return
 
     if uid in ADMIN_IDS and uid in admin_waiting_amount:
         req_id = admin_waiting_amount.pop(uid)
@@ -2122,6 +2261,7 @@ async def main():
 
 if __name__ == "__main__":
     asyncio.run(main())
+
 
 
 
