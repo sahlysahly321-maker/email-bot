@@ -151,6 +151,25 @@ CATEGORY_META = {
     },
 }
 
+ANTI_BAN_NOTES = (
+    "📌 ملاحظات لتجنب حظر أو قفل الحسابات:\n"
+    "• عدم استخدام بروكسي عند تسجيل الدخول على الحساب لأول مرة\n"
+    "• تجنب تسجيل الحسابات على أجهزة كثيرة في نفس الوقت\n"
+    "• يمكنك تغيير كلمة السر إن كنت تريد ولكن يجب إجراؤه بين 6 ساعات إلى 24 ساعة"
+)
+
+ANTI_BAN_CATEGORIES = {"aged_1w_1m", "old", "new_good", "new_normal"}
+
+
+def build_category_notes(cat: str, meta: dict) -> str:
+    parts = []
+    if cat in ANTI_BAN_CATEGORIES:
+        parts.append(escape(ANTI_BAN_NOTES))
+    if meta.get("checkout_note"):
+        parts.append(escape(meta["checkout_note"]))
+    return ("\n\n" + "\n\n".join(parts)) if parts else ""
+
+
 WHEEL_WEIGHTS = [
     ("domain", 22),
     ("new_normal", 23),
@@ -1082,13 +1101,13 @@ async def show_category_items(callback: types.CallbackQuery):
                 available_count += 1
 
     warranty_line = f"\n🛡 {escape(meta['warranty'])}" if meta.get("warranty") else ""
-    extra_note = f"\n\n{escape(meta['checkout_note'])}" if meta.get("checkout_note") else ""
+    notes_block = build_category_notes(cat, meta)
     text = (
         f"<b>{escape(meta['title'])}</b>\n"
         f"💵 السعر للوحدة: <b>{default_price:.2f}$</b>\n"
         f"📦 المتوفر حالياً: <b>{available_count}</b>"
         f"{warranty_line}"
-        f"{extra_note}"
+        f"{notes_block}"
     )
 
     if available_count == 0:
@@ -1110,12 +1129,12 @@ async def ask_buy_quantity(callback: types.CallbackQuery):
     cat = callback.data.split(":", 1)[1]
     meta = CATEGORY_META.get(cat, CATEGORY_META["new_normal"])
     pending_bulk_buy[callback.from_user.id] = cat
-    extra_note = f"\n\n{escape(meta['checkout_note'])}" if meta.get("checkout_note") else ""
+    notes_block = build_category_notes(cat, meta)
     await callback.message.answer(
         f"🔢 أرسل الآن <b>الكمية</b> المطلوبة من فئة <b>{escape(meta['title'])}</b>\n"
         f"• مثال: <code>5</code> (الحد الأقصى للطلب الواحد: {MAX_BULK_QTY})\n"
         "• للإلغاء أرسل <code>/cancel</code>"
-        f"{extra_note}",
+        f"{notes_block}",
         parse_mode="HTML",
     )
     await callback.answer()
@@ -1727,7 +1746,7 @@ async def handle_pending_proof_or_fallback(message: types.Message):
 
         emails_text = "\n".join(f"{i}. <code>{escape(e)}</code>" for i, e in enumerate(delivered_emails, start=1))
         warranty_line = f"\n\n🛡 {escape(meta['warranty'])}" if meta.get("warranty") else ""
-        extra_note = f"\n\n{escape(meta['checkout_note'])}" if meta.get("checkout_note") else ""
+        notes_block = build_category_notes(cat, meta)
         await message.answer(
             "✅ <b>تم الشراء بنجاح!</b>\n\n"
             f"📦 الفئة: {escape(meta['title'])}\n"
@@ -1736,7 +1755,7 @@ async def handle_pending_proof_or_fallback(message: types.Message):
             f"💰 رصيدك المتبقي: <b>{new_balance:.2f}$</b>\n\n"
             f"✉️ <b>الإيميلات:</b>\n{emails_text}"
             f"{warranty_line}"
-            f"{extra_note}",
+            f"{notes_block}",
             parse_mode="HTML",
         )
         return
@@ -2272,6 +2291,7 @@ async def main():
 
 if __name__ == "__main__":
     asyncio.run(main())
+
 
 
 
