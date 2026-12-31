@@ -108,7 +108,7 @@ DEFAULT_SETTINGS = {
     "ref_percent": "5",
     "aged_1w_1m_price": "0.75",
     "old_email_price": "0.80",
-    "new_good_price": "0.45",
+    "new_good_price": "0.50",
     "new_normal_price": "0.18",
     "domain_price": "0.12",
     "outlook_price": "0.12",
