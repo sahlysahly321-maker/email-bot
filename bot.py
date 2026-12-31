@@ -116,11 +116,6 @@ DEFAULT_SETTINGS = {
 }
 
 CATEGORY_META = {
-    "aged_1w_1m": {
-        "title": "⏳ إيميلات عمر (7-30 يوم)",
-        "price_key": "aged_1w_1m_price",
-        "warranty": "إيميلات بعمر تقريبي من أسبوع إلى شهر — كفالة يومين من تاريخ الشراء.",
-    },
     "old": {
         "title": "📁 إيميلات قديمة (1–7 سنوات)",
         "price_key": "old_email_price",
@@ -129,7 +124,7 @@ CATEGORY_META = {
     "new_good": {
         "title": "✨ إيميلات جديدة جودة ممتازة",
         "price_key": "new_good_price",
-        "warranty": "كفالة يومين من تاريخ الشراء.",
+        "warranty": "إيميلات إنشاء من 1 إلى 30 يوم — كفالة يومين من تاريخ الشراء.",
     },
     "new_normal": {
         "title": "🆕 إيميلات جديدة جودة عادية",
@@ -158,7 +153,7 @@ ANTI_BAN_NOTES = (
     "• يمكنك تغيير كلمة السر إن كنت تريد ولكن يجب إجراؤه بين 6 ساعات إلى 24 ساعة"
 )
 
-ANTI_BAN_CATEGORIES = {"aged_1w_1m", "old", "new_good", "new_normal"}
+ANTI_BAN_CATEGORIES = {"old", "new_good", "new_normal"}
 
 
 def build_category_notes(cat: str, meta: dict) -> str:
@@ -173,8 +168,7 @@ def build_category_notes(cat: str, meta: dict) -> str:
 WHEEL_WEIGHTS = [
     ("domain", 22),
     ("new_normal", 23),
-    ("new_good", 20),
-    ("aged_1w_1m", 15),
+    ("new_good", 35),
     ("old", 5),
     ("none", 15),
 ]
@@ -182,9 +176,8 @@ WHEEL_WEIGHTS = [
 WHEEL_LABELS = {
     "domain": "🌐 حساب دومين",
     "new_normal": "🆕 إيميل جديد جودة عادية",
-    "new_good": "✨ إيميل جديد جودة ممتازة",
+    "new_good": "✨ إيميل جديد جودة ممتازة (إنشاء 1–30 يوم)",
     "old": "📁 إيميل قديم",
-    "aged_1w_1m": "⏳ إيميل عمر (7-30 يوم)",
     "none": "😔 حظ أوفر",
 }
 
@@ -516,12 +509,15 @@ def classify_category(item_name: str) -> str:
         or "aged" in name
         or "7-30" in name
         or "7–30" in name
+        or "1-30" in name
+        or "1–30" in name
         or "اسبوع" in name
         or "أسبوع" in name
         or "شهر" in name
+        or "ممتاز" in name
+        or "good" in name
+        or "vip" in name
     ):
-        return "aged_1w_1m"
-    if "ممتاز" in name or "good" in name or "vip" in name:
         return "new_good"
     if "جديد" in name or "new" in name:
         return "new_normal"
@@ -888,9 +884,8 @@ async def show_wheel_menu(message: types.Message):
         "🏆 فرصة لربح نوع واحد من هذه الإيميلات أو الحسابات:\n"
         "• 🌐 حساب دومين\n"
         "• 🆕 إيميل جديد جودة عادية\n"
-        "• ✨ إيميل جديد جودة ممتازة\n"
+        "• ✨ إيميل جديد جودة ممتازة (إنشاء 1–30 يوم)\n"
         "• 📁 إيميل قديم\n"
-        "• ⏳ إيميل عمر (7-30 يوم)\n"
         "• 😔 حظ أوفر\n\n"
         f"🎁 لفاتك المجانية: <b>{free_spins}</b>\n"
         f"📊 تقدم الشحن نحو لفة مجانية: <b>{progress:.2f}$ / {WHEEL_FREE_SPIN_STEP_USD:.0f}$</b>\n"
@@ -1007,7 +1002,7 @@ async def handle_wheel_spin(callback: types.CallbackQuery):
                             break
 
                 if chosen_idx is None:
-                    for fallback_cat in ("domain", "new_normal", "new_good", "old", "aged_1w_1m"):
+                    for fallback_cat in ("domain", "new_normal", "new_good", "old"):
                         for idx, r in enumerate(stock_rows[1:], start=2):
                             if len(r) >= 4 and r[3].strip().lower() == "available":
                                 if classify_category(r[0]) == fallback_cat and r[2].strip():
@@ -1064,7 +1059,6 @@ async def show_categories(message: types.Message):
             cat = classify_category(r[0])
             counts[cat] = counts.get(cat, 0) + 1
 
-    p_aged = parse_price(settings["aged_1w_1m_price"])
     p_old = parse_price(settings["old_email_price"])
     p_good = parse_price(settings["new_good_price"])
     p_norm = parse_price(settings["new_normal_price"])
@@ -1073,9 +1067,8 @@ async def show_categories(message: types.Message):
 
     keyboard = InlineKeyboardMarkup(
         inline_keyboard=[
-            [InlineKeyboardButton(text=f"⏳ إيميلات عمر 7-30 يوم ({counts['aged_1w_1m']}) — {p_aged:.2f}$", callback_data="cat:aged_1w_1m")],
+            [InlineKeyboardButton(text=f"✨ إيميلات جديدة جودة ممتازة ({counts['new_good']}) — {p_good:.2f}$", callback_data="cat:new_good")],
             [InlineKeyboardButton(text=f"📁 إيميلات قديمة (1–7 سنوات) ({counts['old']}) — {p_old:.2f}$", callback_data="cat:old")],
-            [InlineKeyboardButton(text=f"✨ إيميلات جديدة ممتازة ({counts['new_good']}) — {p_good:.2f}$", callback_data="cat:new_good")],
             [InlineKeyboardButton(text=f"🆕 إيميلات جديدة عادية ({counts['new_normal']}) — {p_norm:.2f}$", callback_data="cat:new_normal")],
             [InlineKeyboardButton(text=f"🌐 حسابات دومين ({counts['domain']}) — {p_dom:.2f}$", callback_data="cat:domain")],
             [InlineKeyboardButton(text=f"📨 إيميلات أوتلوك ({counts['outlook']}) — {p_out:.2f}$", callback_data="cat:outlook")],
@@ -2291,6 +2284,7 @@ async def main():
 
 if __name__ == "__main__":
     asyncio.run(main())
+
 
 
 
